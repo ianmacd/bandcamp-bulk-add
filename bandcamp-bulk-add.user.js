@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      4.5
+// @version      4.6
 // @description  Queues every digital release on a Bandcamp /music page and, for
 //               each one, enters the correct minimum price and clicks the
 //               "Download Now" (Add to Cart) button.
@@ -43,22 +43,6 @@
         });
     }
 
-    // Bypass AdGuard Popup Blocker's patched Element.prototype.click.            // ← KEY FIX
-    //                                                                            // ← KEY FIX
-    // AdGuard replaces .click() with its own interceptor and blocks synthetic   // ← KEY FIX
-    // clicks that would trigger navigation (confirmed in diagnostic, file 3,    // ← KEY FIX
-    // lines 154-161). dispatchEvent() is NOT patched by AdGuard.                // ← KEY FIX
-    //                                                                            // ← KEY FIX
-    // We use this for EVERY element click in the script.                        // ← KEY FIX
-    function syntheticClick(el) {                                                 // ← KEY FIX
-        el.dispatchEvent(new MouseEvent('click', {                               // ← KEY FIX
-            bubbles:    true,                                                    // ← KEY FIX
-            cancelable: true,                                                    // ← KEY FIX
-            view:       window,                                                  // ← KEY FIX
-            detail:     1,                                                       // ← KEY FIX
-        }));                                                                     // ← KEY FIX
-    }                                                                            // ← KEY FIX
-
     // Wait for #downloadButtons_download to become visible.
     // Knockout's validate_display_price() sets its display style when the
     // entered price is valid.
@@ -79,6 +63,24 @@
                 reject(new Error('Timeout: checkout container never became visible'));
             }, timeoutMs);
         });
+    }
+
+    // Bypass AdGuard Popup Blocker for navigation-triggering clicks ONLY.       // ← KEY FIX
+    //                                                                            // ← KEY FIX
+    // AdGuard patches Element.prototype.click and blocks synthetic clicks that  // ← KEY FIX
+    // would navigate away from the page (e.g. the "Download Now"/Add to Cart   // ← KEY FIX
+    // checkout button). dispatchEvent() is NOT patched by AdGuard.              // ← KEY FIX
+    //                                                                            // ← KEY FIX
+    // IMPORTANT: this must NOT be used for the buy button that opens the modal. // ← KEY FIX
+    // That button's handler is jQuery-registered and requires a trusted .click()// ← KEY FIX
+    // call. AdGuard ALLOWS that click (inline modal, no navigation). [diag #3]  // ← KEY FIX
+    function syntheticClick(el) {
+        el.dispatchEvent(new MouseEvent('click', {
+            bubbles:    true,
+            cancelable: true,
+            view:       window,
+            detail:     1,
+        }));
     }
 
     function showBanner(msg, colour) {
@@ -102,7 +104,8 @@
 
     // Set the Knockout-controlled #userPrice input.
     // focus → clear → 'input'+'change' → set value → 'input'+'change' → blur
-    // The blur fires Knockout's change handler (validate_display_price).
+    // blur fires Knockout's change handler (validate_display_price),
+    // which makes #downloadButtons_download visible when the price is valid.
     function setPriceInput(el, value) {
         el.focus();
         el.value = '';
@@ -126,7 +129,7 @@
                 borderRadius: '6px', background: '#1da0c3', color: '#fff',
             });
             grid.parentNode.insertBefore(btn, grid);
-            GM_registerMenuCommand('🛒 Add All Digital Releases to Cart', function () { syntheticClick(btn); });
+            GM_registerMenuCommand('🛒 Add All Digital Releases to Cart', function () { btn.click(); });
 
             btn.addEventListener('click', function () {
                 var anchors = Array.from(document.querySelectorAll('#music-grid li[data-item-id] a[href]'));
@@ -185,7 +188,6 @@
 
         // 3. Read minimum price from data-tralbum.
         //    minimum_price_nonzero is the correct floor for all item types.
-        //    Both fixed and NYP items have it set to the actual floor.
         var price = '0';
         try {
             var scriptEl = document.querySelector('script[data-tralbum]');
@@ -202,15 +204,17 @@
         } catch (e) { console.warn('[BC-Cart] data-tralbum error:', e); }
 
         // 4. Find the "Buy Digital Album" button — scoped to h4.compound-button.
-        //    This is button #1 of three; the h4 scope excludes the h3 title
-        //    button (#0) and the "Send as Gift" button (#2). [files 1 & 2]
+        //    Excludes the h3 title button (#0) and the "Send as Gift" button (#2).
         var compoundH4 = digitalItem.querySelector('h4.compound-button, h4.ft.compound-button');
         var buyBtn     = compoundH4 ? compoundH4.querySelector('button') : null;
         if (!buyBtn) { showBanner('⚠️ Buy button not found — skipping.', '#e67e22'); advance(); return; }
 
-        // 5. Open the price modal using syntheticClick to bypass AdGuard.       // ← KEY FIX
+        // 5. Open the price modal using native .click().                         // ← KEY FIX
+        //    AdGuard ALLOWS this click (it opens an inline modal, not a popup).  // ← KEY FIX
+        //    jQuery's handler requires isTrusted=true which only .click() gives. // ← KEY FIX
+        //    Confirmed working in diagnostic (file 3, line 140). [^c2c062#140]   // ← KEY FIX
         showBanner('🛒 Opening modal for "' + title + '"…');
-        syntheticClick(buyBtn);
+        buyBtn.click();                                                           // ← KEY FIX: native .click(), NOT syntheticClick()
 
         // 6. Wait for #userPrice
         var priceInput;
@@ -219,7 +223,7 @@
 
         await wait(400);
 
-        // 7. Set the price (Knockout-compatible event sequence)
+        // 7. Set the price (Knockout-compatible clear-then-set sequence)
         showBanner('💰 Entering ' + price + ' for "' + title + '" (' + queue.length + ' left after this)');
         setPriceInput(priceInput, price);
 
@@ -232,18 +236,20 @@
             advance(); return;
         }
 
-        // 9. Click "Download Now" using syntheticClick to bypass AdGuard.       // ← KEY FIX
-        //    Scoped to #downloadButtons_download to avoid the "OK"/PayPal
-        //    button which also has class download-panel-checkout-button.
+        // 9. Click "Download Now" using syntheticClick to bypass AdGuard.        // ← KEY FIX
+        //    AdGuard BLOCKS .click() on this button because it triggers           // ← KEY FIX
+        //    navigation. dispatchEvent(MouseEvent) bypasses that block.           // ← KEY FIX
+        //    Scoped to #downloadButtons_download to avoid the "OK"/PayPal        // ← KEY FIX
+        //    button which also has class download-panel-checkout-button.          // ← KEY FIX
         var checkoutBtn = container.querySelector('button.download-panel-checkout-button');
         if (checkoutBtn) {
             showBanner('🛒 Clicking "Download Now" for "' + title + '"…');
-            syntheticClick(checkoutBtn);                                          // ← KEY FIX
+            syntheticClick(checkoutBtn);                                          // ← KEY FIX: syntheticClick() bypasses AdGuard
         } else {
             var freeLink = document.querySelector('a.download-panel-free-download-link');
             if (freeLink) {
                 showBanner('📥 Clicking free download for "' + title + '"…');
-                syntheticClick(freeLink);                                         // ← KEY FIX
+                syntheticClick(freeLink);
             } else {
                 showBanner('⚠️ No checkout button found — skipping.', '#e67e22');
             }
