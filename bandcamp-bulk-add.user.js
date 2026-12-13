@@ -1,14 +1,14 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      7.18
+// @version      7.19
 // @description  Queues every digital release on a Bandcamp /music page and POSTs
 //               each directly to the Bandcamp cart API — no modal interaction
 //               except for NYP releases, where the modal is opened briefly to
 //               read absoluteMinCurrency from the Knockout viewmodel.
 //               NYP detection: freeDownloadPage != null in data-tralbum.
-//               Currency is extracted from data-tralbum JSON by regex, falling
-//               back to scanning all inline script blocks.
+//               Currency is resolved from the cart API response, skipping the
+//               session-level USD value to find the item's own currency.
 //               Already-owned releases are detected and skipped.
 // @author       You
 // @match        *://*.bandcamp.com/music
@@ -33,7 +33,7 @@
 
     const path = location.pathname.replace(/\/$/, '');
 
-    function log(msg) { console.log('[BC-Cart v7.18] ' + msg); }
+    function log(msg) { console.log('[BC-Cart v7.19] ' + msg); }
     function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
 
     function waitForElement(selector, timeoutMs) {
@@ -116,26 +116,10 @@
                 else if (!isNaN(mn) && mn > 0) minPrice = mn;
             }
 
-            // Try every available source for the item currency, in order of
-            // reliability. tb.currency and current.price_currency are not
-            // always present, so fall back to regex scanning.
+            // tb.currency and current.price_currency are not reliably present.
+            // Currency is resolved from the cart API response in addToCart()
+            // and passed back for the banner. This is a best-effort pre-fill only.
             var currency = tb.currency || current.price_currency || '';
-
-            // Fallback 1: regex scan of the raw data-tralbum JSON string.
-            if (!currency) {
-                var rawJson = el.getAttribute('data-tralbum');
-                var cm = rawJson.match(/"currency"\s*:\s*"([A-Z]{3})"/);
-                if (cm) currency = cm[1];
-            }
-
-            // Fallback 2: scan all inline <script> blocks on the page.
-            if (!currency) {
-                var scripts = document.querySelectorAll('script:not([src])');
-                for (var s = 0; s < scripts.length; s++) {
-                    var cm2 = scripts[s].textContent.match(/"currency"\s*:\s*"([A-Z]{3})"/);
-                    if (cm2) { currency = cm2[1]; break; }
-                }
-            }
 
             log('getTralbumData: freeDownloadPage=' + (tb.freeDownloadPage ? 'SET' : 'null') +
                 ' minimum_price=' + current.minimum_price +
@@ -238,18 +222,19 @@
                 },
                 data: body,
                 onload: function (resp) {
-                    log('Cart API response ' + resp.status + ': ' + resp.responseText.substring(0, 400));
+                    log('Cart API response ' + resp.status + ': ' + resp.responseText.substring(0, 1500));
                     var parsed = null;
                     try { parsed = JSON.parse(resp.responseText); } catch (_) {}
                     resolve({
-                        ok:     resp.status >= 200 && resp.status < 300,
-                        status: resp.status,
-                        parsed: parsed,
+                        ok:           resp.status >= 200 && resp.status < 300,
+                        status:       resp.status,
+                        parsed:       parsed,
+                        responseText: resp.responseText,
                     });
                 },
                 onerror: function (err) {
                     log('Cart API network error: ' + JSON.stringify(err));
-                    resolve({ ok: false, status: 0, parsed: null });
+                    resolve({ ok: false, status: 0, parsed: null, responseText: '' });
                 },
             });
         });
@@ -276,10 +261,43 @@
             return { ok: false, parsed: addResult.parsed };
         }
 
+        // Resolve the item's own currency. The session-level cart_data.currency
+        // is always "USD" and must be ignored. We scan all "currency":"XXX"
+        // occurrences in the raw response and use the first non-USD value.
+        // If everything is USD (i.e. this is a genuine USD release), we use that.
+        var currency = tb.currency || '';
+        if (!currency) {
+            try {
+                var items = addResult.parsed.cart_data.items;
+                for (var i = 0; i < items.length; i++) {
+                    if (String(items[i].item_id) === String(tb.itemId)) {
+                        currency = items[i].currency || '';
+                        break;
+                    }
+                }
+            } catch (_) {}
+        }
+        if (!currency && addResult.responseText) {
+            var matches = addResult.responseText.match(/"currency"\s*:\s*"([A-Z]{3})"/g);
+            if (matches) {
+                for (var m = 0; m < matches.length; m++) {
+                    var mc = matches[m].match(/"currency"\s*:\s*"([A-Z]{3})"/);
+                    if (mc && mc[1] !== 'USD') { currency = mc[1]; break; }
+                }
+                // If every occurrence is USD, this is a genuine USD release.
+                if (!currency && matches.length) {
+                    var mc0 = matches[0].match(/"currency"\s*:\s*"([A-Z]{3})"/);
+                    if (mc0) currency = mc0[1];
+                }
+            }
+        }
+        log('addToCart: currency resolved to "' + currency + '"');
+
         return {
             ok:         true,
             parsed:     addResult.parsed,
             libraryMin: tb.minPrice,
+            currency:   currency,
         };
     }
 
@@ -377,7 +395,9 @@
             ' id=' + tb.itemId + ' needsModal=' + tb.needsModal +
             ' minPrice=' + tb.minPrice + ' currency=' + tb.currency);
 
-        // displayCurrency is built from the ISO code resolved in getTralbumData().
+        // displayCurrency is built from the ISO code in data-tralbum if available.
+        // For non-NYP releases it is updated after the cart call returns, where
+        // the item's own currency is reliably resolved from the API response.
         var displayCurrency = currencyDisplay(tb.currency);
 
         // Step 4: NYP releases only — open the modal to read absoluteMinCurrency
@@ -400,6 +420,12 @@
         var result = await addToCart(tb);
 
         if (result.ok) {
+            // For non-NYP releases, update displayCurrency from the currency
+            // resolved out of the cart API response, which is more reliable
+            // than data-tralbum for this field.
+            if (!tb.needsModal && result.currency) {
+                displayCurrency = currencyDisplay(result.currency);
+            }
             showBanner('✅ Added "' + tb.title + '" at ' + displayCurrency +
                        result.libraryMin.toFixed(2) + ' (' + queue.length + ' left)', '#27ae60');
         } else {
