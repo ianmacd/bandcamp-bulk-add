@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      7.42
+// @version      7.43
 // @description  Queues every digital release on a Bandcamp /music page and POSTs
 //               each directly to the Bandcamp cart API — no modal interaction
 //               except for NYP releases, where the modal is opened briefly to
@@ -35,11 +35,18 @@
 //               An "Empty Cart" <a> element with classes buttonLink notSkinnable
 //               is injected into #sidecartFooter above the checkout button.
 //               Using an <a> (same element type as #sidecartCheckout) ensures
-//               Bandcamp's CSS rules apply correctly, giving an exact visual
-//               match. No confirmation prompt. Page reloads after emptying.
+//               Bandcamp's CSS rules apply correctly. No confirmation prompt.
+//               Page reloads after emptying.
+//               v7.41: switched Empty Cart element from <button> to <a> so that
+//               the buttonLink/notSkinnable CSS rules (which target <a>) apply
+//               correctly, fixing the height/style mismatch.
 //               v7.42: added border-radius:4px and text-decoration:none to the
 //               Empty Cart link's inline style so its appearance and hover
 //               behaviour match the native Checkout button exactly.
+//               v7.43: set background:#8E2525 on the Empty Cart link — the exact
+//               HSL counterpart of the Checkout button's #4F8E25 (same saturation
+//               and lightness, hue rotated from 96° to 0°) — to signal its
+//               destructive nature whilst remaining visually coherent.
 // @author       You
 // @match        *://*.bandcamp.com/music
 // @match        *://*.bandcamp.com/album/*
@@ -84,7 +91,7 @@
 
     // ── Logging ──────────────────────────────────────────────────────────────────
 
-    function log(msg) { console.log('[BC-Cart v7.42] ' + msg); }
+    function log(msg) { console.log('[BC-Cart v7.43] ' + msg); }
     function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
 
     // ── Stat helpers ─────────────────────────────────────────────────────────────
@@ -621,15 +628,21 @@
     //
     // Uses an <a> element (same type as #sidecartCheckout) so that Bandcamp's
     // CSS rules for a.buttonLink and a.notSkinnable apply correctly, giving an
-    // exact visual match without any hand-rolled colour or padding overrides.
+    // exact visual match in terms of shape, padding, font and hover states.
     //
     // Inline styles:
     //   display:block       — <a> defaults to inline
     //   width:100%          — fills the footer column
     //   margin-bottom:6px   — separates it from the summary row below
+    //   box-sizing:border-box
     //   border-radius:4px   — matches the Checkout button's rounded corners
     //   text-decoration:none— suppresses the browser-default underline on hover
-    //   box-sizing:border-box
+    //   background:#8E2525  — HSL counterpart of Checkout's #4F8E25 (hue 96°→0°,
+    //                         same saturation and lightness); signals destructive
+    //                         action whilst remaining visually coherent
+    //
+    // "Disabled" state during operation uses pointer-events:none + opacity:0.5,
+    // since <a> has no disabled attribute.
 
     function injectEmptyCartButton() {
         var FOOTER_ID   = 'sidecartFooter';
@@ -646,8 +659,6 @@
         }
 
         function doInject(footer) {
-            // Use <a> — same element type as #sidecartCheckout — so that
-            // Bandcamp's a.buttonLink / a.notSkinnable rules apply correctly.
             var btn = document.createElement('a');
             btn.id          = 'bc-empty-cart-btn';
             btn.href        = 'javascript:void(0)';
@@ -661,6 +672,7 @@
                 'box-sizing:border-box',
                 'border-radius:4px',
                 'text-decoration:none',
+                'background:#8E2525',
             ].join('; ') + ';';
 
             footer.insertBefore(btn, footer.firstChild);
@@ -684,7 +696,6 @@
             btn.addEventListener('click', async function (e) {
                 e.preventDefault();
 
-                // Guard against double-clicks.
                 btn.style.pointerEvents = 'none';
                 btn.style.opacity       = '0.5';
                 btn.textContent         = 'Fetching…';
