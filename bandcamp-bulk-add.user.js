@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      7.52
+// @version      7.53
 // @description  Queues every digital release on a Bandcamp /music page and POSTs
 //               each directly to the Bandcamp cart API — no modal interaction
 //               except for NYP releases, where the modal is opened briefly to
@@ -64,20 +64,20 @@
 //               v7.50: experiment (single-request empty) — abandoned.
 //               v7.51: the Empty cart button now removes items with Bandcamp's
 //               own request, req=del (id = cart row id, sync_num, client_id
-//               blank). Row IDs come from the side-cart DOM; the first request
-//               sends a stale sync_num, to which the server replies with the
-//               full cart and the true sync_num, and every later reply updates
-//               the item list and sync_num. req=cart is NEVER sent: it was
-//               found to empty the cart as a side effect.
+//               blank). req=cart is NEVER sent: it was found to empty the cart
+//               as a side effect.
 //               v7.52: full-digital-discography warning. Pages that offer a
 //               "Full Digital Discography" buy item show an amber warning
-//               (release count, discount, price) before the release is added.
-//               The first such page in a run also pauses for DISCOG_PAUSE_MS
-//               with a countdown so that the user can press Abort, empty the
-//               cart and buy the discography instead. The "from here" button
-//               shows the same offer as a note before the run is started.
-//               The digital-item finder no longer matches the discography item
-//               (its title contains "Digital").
+//               before the release is added; the first such page in a run also
+//               pauses for DISCOG_PAUSE_MS so that the user can abort. The
+//               digital-item finder no longer matches the discography item.
+//               v7.53: previous/next release buttons either side of the title
+//               on every album/track page (not shown during a queue run), so
+//               that the user can step through the /music grid by hand. The
+//               grid is cached for GRID_TTL_MS in script storage and shared by
+//               the navigation buttons and the "from here" button. Release
+//               titles are read through releaseTitleText(), which ignores the
+//               navigation buttons.
 // @author       You
 // @match        *://*.bandcamp.com/music
 // @match        *://*.bandcamp.com/album/*
@@ -104,6 +104,7 @@
     const CARTCOUNT_KEY = 'bc_cart_count';
     const SUBTOTAL_KEY  = 'bc_cart_subtotal';
     const DISCOG_KEY    = 'bc_cart_discog_paused';
+    const GRID_KEY      = 'bc_cart_grid_cache';
     const DELAY_DEFAULT = 1500;
 
     const STAT_ADDED  = 'bc_stat_added';
@@ -121,6 +122,9 @@
     // release, so that the user can abort (see discographyCheck).
     const DISCOG_PAUSE_MS = 10000;
 
+    // How long a fetched /music grid is reused (see loadGrid).
+    const GRID_TTL_MS = 10 * 60 * 1000;
+
     const path = location.pathname.replace(/\/$/, '');
     const isAlbumOrTrack = /^\/(album|track)\//.test(path);
 
@@ -135,7 +139,7 @@
 
     // ── Logging ──────────────────────────────────────────────────────────────────
 
-    function log(msg) { console.log('[BC-Cart v7.52] ' + msg); }
+    function log(msg) { console.log('[BC-Cart v7.53] ' + msg); }
     function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
 
     // ── Stat helpers ─────────────────────────────────────────────────────────────
@@ -340,6 +344,20 @@
         return 'a';
     }
 
+    // The release title as shown on the page. The previous/next buttons live
+    // inside the title element, so they are removed from a clone before the
+    // text is read.
+    function releaseTitleText() {
+        var h = document.querySelector('h2.trackTitle') ||
+                document.querySelector('#name-section h2');
+        if (!h) return '';
+        var c = h.cloneNode(true);
+        Array.from(c.querySelectorAll('.bc-nav-btn')).forEach(function (n) {
+            n.parentNode.removeChild(n);
+        });
+        return c.textContent.trim();
+    }
+
     // ── Buy-item finders ─────────────────────────────────────────────────────────
     //
     // The buy box is a list of li.buyItem entries. A page may offer, among
@@ -518,6 +536,19 @@
     }
 
     // ── Grid URL fetcher ─────────────────────────────────────────────────────────
+    //
+    // callback(urls, origin, titles): urls is the ordered list of release URLs,
+    // titles maps URL → release title (best effort; may lack entries). On
+    // failure the callback receives (null, null, {}).
+
+    function firstTextOf(el) {
+        if (!el) return '';
+        for (var i = 0; i < el.childNodes.length; i++) {
+            var n = el.childNodes[i];
+            if (n.nodeType === 3 && n.textContent.trim()) return n.textContent.trim();
+        }
+        return '';
+    }
 
     function fetchGridUrls(musicUrl, callback) {
         log('fetchGridUrls: ' + musicUrl);
@@ -527,20 +558,25 @@
             onload: function (resp) {
                 if (resp.status < 200 || resp.status >= 300) {
                     log('fetchGridUrls: HTTP ' + resp.status);
-                    callback(null, null);
+                    callback(null, null, {});
                     return;
                 }
                 var gridOrigin = new URL(musicUrl).origin;
                 var parser     = new DOMParser();
                 var doc        = parser.parseFromString(resp.responseText, 'text/html');
-                var seen = {}, urls = [];
+                var seen = {}, urls = [], titles = {};
 
                 var anchors = Array.from(
                     doc.querySelectorAll('#music-grid li[data-item-id] a[href]'));
                 anchors.forEach(function (a) {
                     var url = normaliseUrl(
                         new URL(a.getAttribute('href'), gridOrigin).href);
-                    if (!seen[url]) { seen[url] = true; urls.push(url); }
+                    if (!seen[url]) {
+                        seen[url] = true;
+                        urls.push(url);
+                        var t = firstTextOf(a.querySelector('p.title'));
+                        if (t) titles[url] = t;
+                    }
                 });
                 log('fetchGridUrls: <li> pass → ' + urls.length + ' release(s)');
 
@@ -554,7 +590,11 @@
                             if (!item.page_url) return;
                             var url = normaliseUrl(
                                 new URL(item.page_url, gridOrigin).href);
-                            if (!seen[url]) { seen[url] = true; urls.push(url); }
+                            if (!seen[url]) {
+                                seen[url] = true;
+                                urls.push(url);
+                                if (item.title) titles[url] = String(item.title);
+                            }
                         });
                         log('fetchGridUrls: data-client-items added ' +
                             (urls.length - beforeCount) + ' more release(s)');
@@ -564,12 +604,56 @@
                 }
 
                 log('fetchGridUrls: total ' + urls.length + ' release(s)');
-                callback(urls, gridOrigin);
+                callback(urls, gridOrigin, titles);
             },
             onerror: function () {
                 log('fetchGridUrls: network error');
-                callback(null, null);
+                callback(null, null, {});
             },
+        });
+    }
+
+    // Cached, de-duplicated access to the grid. The cache lives in script
+    // storage (shared across Bandcamp subdomains) for GRID_TTL_MS. A cached
+    // grid that does not contain mustContain (a normalised URL) is refetched,
+    // unless it was fetched within the last 15 seconds. Concurrent callers for
+    // the same grid share one request.
+    var gridPending = null;
+
+    function loadGrid(musicUrl, mustContain, callback) {
+        try {
+            var c = JSON.parse(GM_getValue(GRID_KEY, 'null'));
+            if (c && c.musicUrl === musicUrl && Array.isArray(c.urls) && c.urls.length &&
+                Date.now() - c.time < GRID_TTL_MS &&
+                (Date.now() - c.time < 15000 || !mustContain ||
+                 c.urls.indexOf(mustContain) >= 0)) {
+                log('loadGrid: using cached grid (' + c.urls.length + ' releases, ' +
+                    Math.round((Date.now() - c.time) / 1000) + ' s old)');
+                callback(c.urls, new URL(musicUrl).origin, c.titles || {});
+                return;
+            }
+        } catch (_) {}
+
+        if (gridPending && gridPending.musicUrl === musicUrl) {
+            gridPending.callbacks.push(callback);
+            return;
+        }
+
+        var pending = { musicUrl: musicUrl, callbacks: [callback] };
+        gridPending = pending;
+        fetchGridUrls(musicUrl, function (urls, origin, titles) {
+            gridPending = null;
+            if (urls && urls.length) {
+                try {
+                    GM_setValue(GRID_KEY, JSON.stringify({
+                        musicUrl: musicUrl,
+                        time:     Date.now(),
+                        urls:     urls,
+                        titles:   titles || {},
+                    }));
+                } catch (e) { log('loadGrid: could not cache grid: ' + e); }
+            }
+            pending.callbacks.forEach(function (cb) { cb(urls, origin, titles || {}); });
         });
     }
 
@@ -1159,6 +1243,114 @@
 
     injectEmptyCartButton();
 
+    // ── Previous / next release buttons ──────────────────────────────────────────
+    //
+    // Two links are placed inside the release title element, one before the
+    // title text and one after it, so that the user can step through the
+    // /music grid by hand. "Previous" is the entry before this release in the
+    // grid, "next" the entry after it (the same direction as "Following
+    // Releases"). Each is a real <a href>, so middle-click opens a new tab.
+    // They are greyed out until the grid is known, at either end of the grid,
+    // and when this page is not in the grid.
+
+    function injectNavButtons() {
+        waitForElement('h2.trackTitle, #name-section h2').then(function () {
+            var h2 = document.querySelector('#name-section h2.trackTitle') ||
+                     document.querySelector('h2.trackTitle') ||
+                     document.querySelector('#name-section h2');
+            if (!h2 || h2.querySelector('.bc-nav-btn')) return;
+
+            function makeNav(id, glyph) {
+                var a = document.createElement('a');
+                a.id          = id;
+                a.className   = 'bc-nav-btn';
+                a.textContent = glyph;
+                Object.assign(a.style, {
+                    display:        'inline-block',
+                    margin:         '0 12px',
+                    padding:        '2px 10px',
+                    fontSize:       '0.5em',
+                    lineHeight:     '1.4',
+                    verticalAlign:  'middle',
+                    borderRadius:   '4px',
+                    textDecoration: 'none',
+                    userSelect:     'none',
+                    fontFamily:     'sans-serif',
+                });
+                a.style.setProperty('color', '#fff', 'important');
+                a.style.setProperty('text-decoration', 'none', 'important');
+                return a;
+            }
+
+            function setNav(a, url, tip) {
+                if (url) {
+                    a.href = url;
+                    a.style.background = '#1da0c3';
+                    a.style.opacity    = '1';
+                    a.style.cursor     = 'pointer';
+                } else {
+                    a.removeAttribute('href');
+                    a.style.background = '#7f8c8d';
+                    a.style.opacity    = '0.4';
+                    a.style.cursor     = 'default';
+                }
+                a.title = tip;
+            }
+
+            var prev = makeNav('bc-nav-prev', '◀');
+            var next = makeNav('bc-nav-next', '▶');
+            setNav(prev, null, 'Loading the release list…');
+            setNav(next, null, 'Loading the release list…');
+
+            h2.insertBefore(prev, h2.firstChild);
+            h2.appendChild(next);
+            log('injectNavButtons: buttons placed in <' + h2.tagName.toLowerCase() +
+                ' class="' + h2.className + '"> inside ' +
+                (h2.parentNode && h2.parentNode.id ? '#' + h2.parentNode.id : '(no id)'));
+
+            var musicUrl = getMusicPageUrl();
+            var here     = normaliseUrl(location.href);
+
+            loadGrid(musicUrl, here, function (urls, origin, titles) {
+                if (!urls || !urls.length) {
+                    var t1 = 'The release list at ' + musicUrl + ' could not be read.';
+                    setNav(prev, null, t1);
+                    setNav(next, null, t1);
+                    log('injectNavButtons: grid unavailable');
+                    return;
+                }
+                var idx = urls.indexOf(here);
+                if (idx < 0) {
+                    var t2 = 'This release is not in the grid at ' + musicUrl +
+                             ' (' + urls.length + ' releases).';
+                    setNav(prev, null, t2);
+                    setNav(next, null, t2);
+                    log('injectNavButtons: current page not in grid (' + urls.length + ')');
+                    return;
+                }
+
+                function describe(label, i) {
+                    var name = titles && titles[urls[i]] ? ': "' + titles[urls[i]] + '"' : '';
+                    return label + ' in grid' + name + ' (' + (i + 1) + ' of ' + urls.length + ')';
+                }
+
+                if (idx > 0) {
+                    setNav(prev, urls[idx - 1], describe('Previous', idx - 1));
+                } else {
+                    setNav(prev, null, 'This is the first release in the grid.');
+                }
+                if (idx < urls.length - 1) {
+                    setNav(next, urls[idx + 1], describe('Next', idx + 1));
+                } else {
+                    setNav(next, null, 'This is the last release in the grid.');
+                }
+                log('injectNavButtons: release ' + (idx + 1) + ' of ' + urls.length);
+            });
+        }).catch(function () {
+            log('injectNavButtons: no release title element found');
+        });
+    }
+
     // ── Core page processor ──────────────────────────────────────────────────────
 
     async function processPage(queue, advance, progress) {
@@ -1189,9 +1381,7 @@
             /you own this/i.test(digitalItem.textContent);
         if (alreadyOwned) {
             incStat(STAT_OWNED);
-            var ownedTitle = document.querySelector('h2.trackTitle') ||
-                             document.querySelector('#name-section h2');
-            var ownedName = ownedTitle ? ownedTitle.textContent.trim() : '(unknown)';
+            var ownedName = releaseTitleText() || '(unknown)';
             showBanner('❤️ Already owned: "' + ownedName + '" — skipping.', '#27ae60');
             if (advance) setTimeout(advance, getDelay());
             return;
@@ -1200,9 +1390,7 @@
         // Free e-mail downloads are not sold through the cart: skip them.
         if (isFreeEmailDownload(digitalItem)) {
             incStat(STAT_FREE);
-            var freeTitle = document.querySelector('h2.trackTitle') ||
-                            document.querySelector('#name-section h2');
-            var freeName = freeTitle ? freeTitle.textContent.trim() : '(unknown)';
+            var freeName = releaseTitleText() || '(unknown)';
             showBanner('🎁 Free e-mail download: "' + freeName + '" — skipping.', '#7f8c8d');
             if (advance) setTimeout(advance, getDelay());
             return;
@@ -1441,6 +1629,10 @@
         processPage(queue, advanceQueue, { idx: queueIdx, total: queueTotal });
     }
 
+    // ── Previous / next buttons (not reached during a queue run) ────────────────
+
+    injectNavButtons();
+
     // ── Phase 2b: from-here mode ─────────────────────────────────────────────────
 
     waitForElement('li.buyItem').then(function () {
@@ -1516,7 +1708,7 @@
             btn.insertAdjacentElement('afterend', note);
         })();
 
-        fetchGridUrls(musicUrl, function (allUrls) {
+        loadGrid(musicUrl, normaliseUrl(location.href), function (allUrls) {
             cachedUrls = allUrls || [];
 
             var idx = cachedUrls.indexOf(normaliseUrl(location.href));
@@ -1610,7 +1802,7 @@
                 startQueue(cachedUrls);
             } else {
                 btn.textContent = '⏳ Fetching discography…';
-                fetchGridUrls(musicUrl, function (allUrls) {
+                loadGrid(musicUrl, normaliseUrl(location.href), function (allUrls) {
                     startQueue(allUrls);
                 });
             }
