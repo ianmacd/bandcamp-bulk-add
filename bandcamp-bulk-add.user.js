@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      7.66
+// @version      7.67
 // @description  Queues every digital release on a Bandcamp /music page and POSTs
 //               each directly to the Bandcamp cart API — no modal interaction
 //               except for NYP releases, where the modal is opened briefly to
@@ -182,6 +182,12 @@
 //               (bc_cart_next names this page); otherwise it offers to resume
 //               if releases are still queued, or discards the stale state
 //               without starting anything. Phase 2b's errors are now logged.
+//               v7.67: the action links in the sentence below the buy links
+//               no longer force a colour when they are active: they take the
+//               colour that the page gives its own purchase links, which the
+//               artist may have customised. The grey (#999) is applied only
+//               while a link is disabled (for example, while its grid is still
+//               loading); setActionState removes it again on activation.
 // @author       You
 // @match        *://*.bandcamp.com/music
 // @match        *://*.bandcamp.com/album/*
@@ -282,7 +288,7 @@
     // ── Logging ──────────────────────────────────────────────────────────────────
 
     function log(msg) {
-        console.log('[BC-Cart v7.66] ' + msg);
+        console.log('[BC-Cart v7.67] ' + msg);
         // Remember why the in-place side-cart update failed (shown after a
         // fallback reload).
         var m = /^(?:updateSideCartInPlace: |refreshSideCart: the in-place update threw: )(.*)$/.exec(msg);
@@ -2448,6 +2454,9 @@
     //     the page reloaded; the status line is then saved and put back, so
     //     the links do not reappear and the same release cannot be added twice
     //     by accident.
+    //   - Colours (v7.67): an active link carries no colour of its own, so it
+    //     shows the page's own link colour (which the artist may have changed).
+    //     Only a disabled link is given grey.
 
     waitForElement('li.buyItem').then(function () {
         var digitalItem = findDigitalItem();
@@ -2484,9 +2493,15 @@
             return a;
         }
 
+        // Enabled: no inline colour, so the page's own link colour applies.
+        // Disabled: grey, until the link becomes active.
         function setActionState(a, enabled, tip) {
             a.dataset.enabled = enabled ? '1' : '0';
-            a.style.setProperty('color', enabled ? '#1da0c3' : '#999', 'important');
+            if (enabled) {
+                a.style.removeProperty('color');
+            } else {
+                a.style.setProperty('color', '#999', 'important');
+            }
             a.style.setProperty('text-decoration', enabled ? 'underline' : 'none', 'important');
             a.style.cursor = enabled ? 'pointer' : 'default';
             a.title = tip || '';
