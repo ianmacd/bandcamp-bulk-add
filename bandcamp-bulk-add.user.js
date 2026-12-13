@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      7.29
+// @version      7.30
 // @description  Queues every digital release on a Bandcamp /music page and POSTs
 //               each directly to the Bandcamp cart API — no modal interaction
 //               except for NYP releases, where the modal is opened briefly to
@@ -21,6 +21,9 @@
 //               a "More from <Label>" (.back-to-label-link) anchor is present,
 //               otherwise the artist's own host — then queues the current
 //               release plus all following ones.
+//               Grid URLs are read from the data-client-items JSON attribute on
+//               <ol#music-grid>, which contains the full catalogue regardless of
+//               size. Falls back to <li> href scraping for small catalogues.
 //               Both buttons display exact release counts before being clicked.
 //               Already-owned releases are detected and skipped.
 // @author       You
@@ -49,7 +52,7 @@
 
     var aborted = false;
 
-    function log(msg) { console.log('[BC-Cart v7.29] ' + msg); }
+    function log(msg) { console.log('[BC-Cart v7.30] ' + msg); }
     function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
 
     function waitForElement(selector, timeoutMs) {
@@ -177,10 +180,8 @@
         return 'a';
     }
 
-    // ── Grid URL helpers ─────────────────────────────────────────────────────────
+    // ── Music-page URL resolver ──────────────────────────────────────────────────
 
-    // Returns the /music page URL to use as the release grid source.
-    // Prefers the label's host when a .back-to-label-link anchor is present.
     function getMusicPageUrl() {
         var labelLink = document.querySelector('.back-to-label-link');
         if (labelLink && labelLink.href) {
@@ -194,8 +195,14 @@
         return location.origin + '/music';
     }
 
-    // Fetch a /music page and return a deduped, normalised array of release URLs.
-    // Resolves hrefs against gridOrigin (the host of the music page itself).
+    // ── Grid URL fetcher ─────────────────────────────────────────────────────────
+    //
+    // Bandcamp server-renders only the first 16 releases as <li> children.
+    // The FULL catalogue is stored in the data-client-items attribute on
+    // <ol id="music-grid"> as entity-encoded JSON: [{page_url, title, …}, …].
+    // We parse that attribute first; if absent (small catalogues) we fall back
+    // to scraping the rendered <li> anchors.
+
     function fetchGridUrls(musicUrl, callback) {
         log('fetchGridUrls: ' + musicUrl);
         GM_xmlhttpRequest({
@@ -208,17 +215,41 @@
                     return;
                 }
                 var gridOrigin = new URL(musicUrl).origin;
-                var parser  = new DOMParser();
-                var doc     = parser.parseFromString(resp.responseText, 'text/html');
-                var anchors = Array.from(
-                    doc.querySelectorAll('#music-grid li[data-item-id] a[href]'));
+                var parser     = new DOMParser();
+                var doc        = parser.parseFromString(resp.responseText, 'text/html');
                 var seen = {}, urls = [];
-                anchors.forEach(function (a) {
-                    var url = normaliseUrl(
-                        new URL(a.getAttribute('href'), gridOrigin).href);
-                    if (!seen[url]) { seen[url] = true; urls.push(url); }
-                });
-                log('fetchGridUrls: ' + urls.length + ' release(s) found');
+
+                // Primary: data-client-items JSON — contains ALL releases.
+                var grid = doc.querySelector('ol#music-grid');
+                var clientItemsAttr = grid && grid.getAttribute('data-client-items');
+                if (clientItemsAttr) {
+                    try {
+                        var items = JSON.parse(clientItemsAttr);
+                        items.forEach(function (item) {
+                            if (!item.page_url) return;
+                            var url = normaliseUrl(
+                                new URL(item.page_url, gridOrigin).href);
+                            if (!seen[url]) { seen[url] = true; urls.push(url); }
+                        });
+                        log('fetchGridUrls: data-client-items → ' + urls.length + ' release(s)');
+                    } catch (e) {
+                        log('fetchGridUrls: data-client-items parse error: ' + e);
+                    }
+                }
+
+                // Fallback: rendered <li> anchors (catalogues of ≤16 releases).
+                if (!urls.length) {
+                    var anchors = Array.from(
+                        doc.querySelectorAll('#music-grid li[data-item-id] a[href]'));
+                    anchors.forEach(function (a) {
+                        var url = normaliseUrl(
+                            new URL(a.getAttribute('href'), gridOrigin).href);
+                        if (!seen[url]) { seen[url] = true; urls.push(url); }
+                    });
+                    log('fetchGridUrls: <li> fallback → ' + urls.length + ' release(s)');
+                }
+
+                log('fetchGridUrls: total ' + urls.length + ' release(s)');
                 callback(urls, gridOrigin);
             },
             onerror: function () {
@@ -578,19 +609,39 @@
     }
 
     // ── Phase 1: /music page ─────────────────────────────────────────────────────
+    //
+    // The full catalogue is in data-client-items on the <ol>; use the same
+    // parsing logic as fetchGridUrls so the button count is consistent.
 
     if (path === '/music') {
         waitForElement('#music-grid').then(function (grid) {
 
-            // Count releases already in the DOM — no fetch needed.
-            var anchors = Array.from(
-                document.querySelectorAll('#music-grid li[data-item-id] a[href]'));
-            var seen = {}, urls = [];
-            anchors.forEach(function (a) {
-                var url = normaliseUrl(a.href);
-                if (!seen[url]) { seen[url] = true; urls.push(url); }
-            });
+            function readLocalGridUrls() {
+                var seen = {}, urls = [];
+                var clientItemsAttr = grid.getAttribute('data-client-items');
+                if (clientItemsAttr) {
+                    try {
+                        var items = JSON.parse(clientItemsAttr);
+                        items.forEach(function (item) {
+                            if (!item.page_url) return;
+                            var url = normaliseUrl(
+                                new URL(item.page_url, location.origin).href);
+                            if (!seen[url]) { seen[url] = true; urls.push(url); }
+                        });
+                    } catch (_) {}
+                }
+                if (!urls.length) {
+                    Array.from(
+                        document.querySelectorAll('#music-grid li[data-item-id] a[href]')
+                    ).forEach(function (a) {
+                        var url = normaliseUrl(a.href);
+                        if (!seen[url]) { seen[url] = true; urls.push(url); }
+                    });
+                }
+                return urls;
+            }
 
+            var urls = readLocalGridUrls();
             var btn = makeButton('🛒 Add ' + urls.length + ' Digital Releases to Cart');
             btn.style.margin = '16px auto';
             grid.parentNode.insertBefore(btn, grid);
@@ -599,14 +650,7 @@
                 function () { btn.click(); });
 
             btn.addEventListener('click', function () {
-                // Re-read in case the grid updated dynamically after injection.
-                var anchors2 = Array.from(
-                    document.querySelectorAll('#music-grid li[data-item-id] a[href]'));
-                var seen2 = {}, urls2 = [];
-                anchors2.forEach(function (a) {
-                    var url = normaliseUrl(a.href);
-                    if (!seen2[url]) { seen2[url] = true; urls2.push(url); }
-                });
+                var urls2 = readLocalGridUrls();
                 if (!urls2.length) {
                     showBanner('⚠️ No releases found.', '#c0392b'); return;
                 }
@@ -662,11 +706,10 @@
         });
         if (!digitalItem) return;
 
-        // Inject the button immediately with a placeholder whilst the count loads.
         var btn = makeButton('🛒 Add This + … Following Releases to Cart');
-        btn.style.margin   = '10px 0 4px 0';
-        btn.disabled       = true;
-        btn.style.opacity  = '0.6';
+        btn.style.margin  = '10px 0 4px 0';
+        btn.disabled      = true;
+        btn.style.opacity = '0.6';
 
         var linksEl = digitalItem.querySelector('.buyItemLinks');
         if (linksEl) {
@@ -678,14 +721,13 @@
         GM_registerMenuCommand('🛒 Add This + All Following Releases to Cart',
             function () { btn.click(); });
 
-        // Fetch the grid in the background to learn the count, then arm the button.
-        var musicUrl  = getMusicPageUrl();
-        var cachedUrls = null;   // populated by the prefetch
+        var musicUrl   = getMusicPageUrl();
+        var cachedUrls = null;
 
         fetchGridUrls(musicUrl, function (allUrls) {
             if (!allUrls || !allUrls.length) {
-                btn.textContent  = '🛒 Add This + All Following Releases to Cart';
-                btn.disabled     = false;
+                btn.textContent   = '🛒 Add This + All Following Releases to Cart';
+                btn.disabled      = false;
                 btn.style.opacity = '1';
                 cachedUrls = [];
                 return;
@@ -695,13 +737,14 @@
 
             var currentUrl  = normaliseUrl(location.href);
             var idx         = allUrls.indexOf(currentUrl);
-            if (idx < 0) idx = 0;   // not found — will queue from top
+            if (idx < 0) idx = 0;
             var followCount = allUrls.length - idx - 1;
 
-            log('Phase 2b prefetch: idx=' + idx + ' followCount=' + followCount);
+            log('Phase 2b prefetch: idx=' + idx +
+                ' of ' + allUrls.length + ' → followCount=' + followCount);
 
-            btn.textContent  = '🛒 Add This + ' + followCount + ' Following Releases to Cart';
-            btn.disabled     = false;
+            btn.textContent   = '🛒 Add This + ' + followCount + ' Following Releases to Cart';
+            btn.disabled      = false;
             btn.style.opacity = '1';
         });
 
@@ -723,10 +766,7 @@
                 var idx = allUrls.indexOf(currentUrl);
                 log('Phase 2b click: currentUrl=' + currentUrl +
                     ' idx=' + idx + ' total=' + allUrls.length);
-                if (idx < 0) {
-                    log('Phase 2b: not found in grid — starting from top');
-                    idx = 0;
-                }
+                if (idx < 0) { idx = 0; }
 
                 var queueRest = allUrls.slice(idx + 1);
 
@@ -762,10 +802,8 @@
             }
 
             if (cachedUrls !== null) {
-                // Prefetch already completed — use the cached list immediately.
                 startQueue(cachedUrls);
             } else {
-                // Prefetch still in flight (very fast click) — fetch again.
                 btn.textContent = '⏳ Fetching discography…';
                 fetchGridUrls(musicUrl, function (allUrls) {
                     startQueue(allUrls);
