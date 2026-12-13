@@ -33,7 +33,7 @@ directly to the cart, without opening the buy dialog.
 - **Price limits, one per currency.** Optionally skip any release whose price
   (after any discount) is at or above a limit you set for its currency, for
   example `GBP=20, USD=25`. No currency conversion is made.
-- **Full-discography purchases.** Where an artist or label sells its whole
+- **Full-discography purchases.** Where an artist or label sells their whole
   digital discography as a single item, the script can add that item, with
   your discount code applied.
 - **Discography warning.** When you add releases one by one from an artist or
