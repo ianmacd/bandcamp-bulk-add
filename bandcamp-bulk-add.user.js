@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      5.0
+// @version      5.1
 // @description  Queues every digital release on a Bandcamp /music page and adds
 //               each to the cart at the correct minimum price.
 //               Requires AdGuard Popup Blocker to be disabled for bandcamp.com.
@@ -25,7 +25,7 @@
 
     const path = location.pathname.replace(/\/$/, '');
 
-    function log(msg) { console.log('[BC-Cart v5.0] ' + msg); }
+    function log(msg) { console.log('[BC-Cart v5.1] ' + msg); }
     function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
 
     function waitForElement(selector, timeoutMs) {
@@ -42,8 +42,6 @@
         });
     }
 
-    // Wait for #downloadButtons_download to become visible.
-    // validate_display_price() sets its display style when the price is valid.
     function waitForCheckoutVisible(timeoutMs) {
         timeoutMs = timeoutMs || 8000;
         return new Promise(function (resolve, reject) {
@@ -54,9 +52,9 @@
             if (c.style.display !== 'none') { log('Step 8: already visible.'); resolve(c); return; }
             var obs = new MutationObserver(function () {
                 var c = getContainer();
-                if (!c) { obs.disconnect(); reject(new Error('Container left DOM — modal was closed')); return; }
+                if (!c) { obs.disconnect(); reject(new Error('Container left DOM')); return; }
                 if (c.style.display !== 'none') {
-                    log('Step 8: now visible, display="' + c.style.display + '"');
+                    log('Step 8: now visible.');
                     obs.disconnect(); resolve(c);
                 }
             });
@@ -90,25 +88,84 @@
         log(msg);
     }
 
-    // Set the Knockout-controlled #userPrice input and trigger validation.
-    //
-    // KEY INSIGHT: validate_display_price() is bound to the 'change' event.    // ← KEY FIX
-    // Dispatching 'change' programmatically DOES fire the handler.             // ← KEY FIX
-    // Calling blur() ALSO fires 'change' — but it CLOSES the modal too.        // ← KEY FIX
-    // The fix: dispatch 'change' directly. No blur(). Modal stays open.        // ← KEY FIX
-    //                                                                           // ← KEY FIX
-    // Confirmed from logs: blur() at line 781 of file 2380afcefb46 was the     // ← KEY FIX
-    // last action before the script hung — modal closed, container gone.       // ← KEY FIX
-    function setPriceInput(el, value) {
-        log('Setting #userPrice to "' + value + '" (was "' + el.value + '")');
-        el.value = '';
-        el.dispatchEvent(new Event('input',  { bubbles: true }));
+    // Set the price and trigger validate_display_price() directly.              // ← KEY FIX
+    //                                                                            // ← KEY FIX
+    // All previous approaches dispatched synthetic DOM events ('change',        // ← KEY FIX
+    // 'input', Tab keypresses, blur). tko ignores synthetic events because      // ← KEY FIX
+    // they have isTrusted=false. Confirmed: log shows price set correctly       // ← KEY FIX
+    // but container never becomes visible — validate_display_price() never ran. // ← KEY FIX
+    //                                                                            // ← KEY FIX
+    // Fix: bypass the event system entirely.                                    // ← KEY FIX
+    //   1. Write directly to the Knockout observable (not the DOM element)      // ← KEY FIX
+    //      so the viewmodel's internal state has the correct price.             // ← KEY FIX
+    //   2. Call validate_display_price() directly via ko.contextFor().          // ← KEY FIX
+    //      This is the exact function Bandcamp binds to the change event —      // ← KEY FIX
+    //      we simply call it ourselves instead of waiting for an event.         // ← KEY FIX
+    function setPriceAndValidate(el, value) {
+        log('Setting price to "' + value + '" via Knockout viewmodel…');
+
+        // Set the raw DOM value so the input visually shows the price
         el.value = value;
-        el.dispatchEvent(new Event('input',  { bubbles: true }));
-        // Dispatch 'change' directly — triggers validate_display_price()       // ← KEY FIX
-        // without calling blur(), so the modal stays open.                     // ← KEY FIX
-        el.dispatchEvent(new Event('change', { bubbles: true }));               // ← KEY FIX
-        log('Price set. Value now: "' + el.value + '". Change event dispatched (no blur).');
+
+        // Walk up the DOM to find the Knockout context/viewmodel             // ← KEY FIX
+        var validated = false;
+        var node = el;
+        while (node) {
+            try {
+                // ko is Bandcamp's global Knockout instance (tko)
+                var ctx = window.ko && (window.ko.contextFor(node) || { $data: window.ko.dataFor(node) });
+                if (ctx) {
+                    var vm = ctx.$data;
+                    // Look for validate_display_price on the viewmodel or its parents
+                    var targets = [vm, ctx.$parent, ctx.$root];
+                    for (var i = 0; i < targets.length; i++) {
+                        var t = targets[i];
+                        if (t && typeof t.validate_display_price === 'function') {
+                            log('Found validate_display_price on context at depth ' + i + '. Calling it.');
+                            // Also try to write to the Knockout observable directly
+                            if (t.user_price && typeof t.user_price === 'function') {
+                                t.user_price(parseFloat(value));
+                                log('Wrote to user_price observable: ' + value);
+                            }
+                            t.validate_display_price();
+                            validated = true;
+                            break;
+                        }
+                    }
+                }
+            } catch (e) { /* node may not be in a KO context */ }
+            if (validated) break;
+            node = node.parentElement;
+        }
+
+        if (!validated) {
+            // Fallback: try every observable on every KO context on the page
+            log('validate_display_price not found by walking DOM — trying broader search…');
+            var allNodes = document.querySelectorAll('[data-bind]');
+            for (var j = 0; j < allNodes.length; j++) {
+                try {
+                    var d = window.ko && window.ko.dataFor(allNodes[j]);
+                    if (d && typeof d.validate_display_price === 'function') {
+                        if (d.user_price && typeof d.user_price === 'function') {
+                            d.user_price(parseFloat(value));
+                            log('Wrote to user_price observable (broad search).');
+                        }
+                        d.validate_display_price();
+                        log('Called validate_display_price via broad search.');
+                        validated = true;
+                        break;
+                    }
+                } catch (e) {}
+            }
+        }
+
+        if (!validated) {
+            log('WARN: validate_display_price not found anywhere. Falling back to event dispatch.');
+            el.dispatchEvent(new Event('input',  { bubbles: true }));
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+
+        log('Price set. DOM value: "' + el.value + '". Validated: ' + validated);
     }
 
     // ── Phase 1: /music page ──────────────────────────────────────────────────────
@@ -207,24 +264,20 @@
         log('Step 5: clicked.');
 
         log('Step 6: waiting for #userPrice…');
-        var priceInput;
-        try { priceInput = await waitForElement('#userPrice'); }
+        try { await waitForElement('#userPrice'); }
         catch (_) { showBanner('⚠️ Price input did not appear — skipping.', '#e67e22'); advance(); return; }
+
+        // Re-query fresh after a short settle
+        await wait(300);
+        var priceInput = document.querySelector('#userPrice');
+        if (!priceInput) { showBanner('⚠️ #userPrice vanished — skipping.', '#e67e22'); advance(); return; }
         log('Step 6: found, value="' + priceInput.value + '"');
 
-        // Brief pause for the modal to fully render before we touch the input
-        await wait(300);
-
-        // Re-query fresh in case Knockout replaced the element during render
-        priceInput = document.querySelector('#userPrice');
-        if (!priceInput) { showBanner('⚠️ #userPrice vanished — skipping.', '#e67e22'); advance(); return; }
-        log('Step 7: fresh reference, value="' + priceInput.value + '"');
-
         showBanner('💰 Entering ' + price + ' for "' + title + '" (' + queue.length + ' left after this)');
-        setPriceInput(priceInput, price);
+        setPriceAndValidate(priceInput, price);
 
-        // Brief pause for Knockout to process the change event
-        await wait(300);
+        // Give Knockout time to update the UI after validate_display_price()
+        await wait(500);
 
         log('Step 8: waiting for checkout container…');
         var container;
