@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      7.80
+// @version      7.83
 // @description  Queues every digital release on a Bandcamp /music page and POSTs
 //               each directly to the Bandcamp cart API. The buy dialog is never
 //               opened: the minimum for a name-your-price release is read from
@@ -35,12 +35,13 @@
 //               Tampermonkey variable bc_cart_discount_codes (Storage tab, or
 //               the menu command) is an object such as {"affin":"2026"}. For
 //               each release the code for the release's own host is tried
-//               first, then the code for the page's label (its "back to / more
-//               from" link). Bandcamp is asked whether the code is valid
-//               (POST /lookup_discount_cb); if it is, the release is added by
-//               the same direct POST, carrying the code's discount_id and
-//               discount_type and the discounted price. The buy dialog is not
-//               used. See "Discount codes" below.
+//               first, then the code for the host of the grid that the run was
+//               started from (v7.83), then the code for the page's label (its
+//               "back to / more from" link). Bandcamp is asked whether the code
+//               is valid (POST /lookup_discount_cb); if it is, the release is
+//               added by the same direct POST, carrying the code's discount_id
+//               and discount_type and the discounted price. The buy dialog is
+//               not used. See "Discount codes" below.
 //               Currency symbol resolution (in priority order):
 //                 1. DOM: bare ISO code in .buyItemExtra (e.g. "SEK")
 //                 2. DOM: leading symbol before first digit (e.g. "£9.99")
@@ -329,15 +330,68 @@
 //               that adds the discography bundle (see addDiscographyToCart). The
 //               rules are those for a single release: the discount code for the
 //               page's own host is tried first, then the label's (a code stacks
-//               with the offer's own discount); the price limit is compared with
-//               the discounted price; the reply is checked as usual. The bundle
+//               with the offer's own discount); the reply is checked as usual.
+//               The price limit (bc_cart_max_prices) deliberately does NOT
+//               apply to the discography: it is a per-release limit. The bundle
 //               is sent as req=add with item_type "b" and the bundle's own id
 //               (see findBundleData / itemTypeCode). The side cart is not built
 //               in place for a bundle (its row layout has not been observed), so
 //               the page is reloaded once and the banner is restored. The link
 //               does nothing while a run is active in the tab (press Abort
 //               first), since it uses the run's tracking keys.
+//               v7.81: adding the discography no longer reloads the page. The
+//               side cart row for the bundle is built in place with the page's
+//               own Sidecart.add_item_to_list, as for a single release
+//               (updateSideCartInPlace); the reload of v7.80 remains only as the
+//               fallback. After the row is drawn it is checked: it must be in the
+//               document and contain the bundle's title or the artist's name,
+//               otherwise the reload is used and the reason is reported in the
+//               banner. The row's HTML is logged to the console. The row's text
+//               is taken from the discography block ("Get all 9 Sam Fribush
+//               releases available on Bandcamp…") by readBundleText, so that the
+//               artist's name has its real capitalisation (data-tralbum may hold
+//               it in capitals) and the release count is filled in, as in a row
+//               that Bandcamp draws itself ("Sam Fribush, full digital
+//               discography (9 releases)"). The count is passed to the row as
+//               tralbum_count; if the template still leaves "( releases)" blank,
+//               fixBundleRowCount writes the number into the drawn row. The
+//               bundle's art falls back to the page's cover when the bundle has
+//               none (getBundleTb).
+//               v7.82: adding an item that is already in the cart no longer
+//               triggers the "cart changed elsewhere" prompt. Bandcamp replaces
+//               such a row: the old row id vanishes, a new row is created at the
+//               end, and sync_num rises by 2. The row ids that hold the item are
+//               read from the page's Sidecart before the request
+//               (rowsHoldingItem); addToCart treats their disappearance as
+//               expected, allows the extra sync_num step (checkSyncNum's
+//               "allowed" argument), and skips the total checks, since the old
+//               row's price is unknown. (This entry was written in v7.83 from the
+//               code's own comments: the v7.82 changes were in the script but
+//               not in this changelog.)
+//               v7.83: fixed the grid's discount code not being tried when the
+//               label's back-link points to a custom domain. The label was
+//               worked out afresh on every page from the .back-to-label-link
+//               href, and for a label such as echoesblue that link is
+//               https://store.echoesblue.com/ (which redirects to
+//               https://echoesblue.bandcamp.com/). hostKey() only strips
+//               ".bandcamp.com", so the key became "store.echoesblue.com", which
+//               never matched an "echoesblue" entry, and no label code was tried.
+//               The script never stored the host of the grid the run was started
+//               from. It now does (GRID_HOST_KEY, in the tab's run state, cleared
+//               with the rest of it): the /music button saves location.hostname;
+//               a "this and N following" link saves the host that the grid's
+//               address resolved to after redirects (resp.finalUrl, kept in the
+//               grid cache; a cache entry without it is refetched). The codes
+//               are tried in the order: release host, saved grid host, the
+//               page's back-link host (discountCandidates). "just this" saves no
+//               grid host, so it still falls back on the back-link only, and the
+//               discography link ignores the saved host. If finalUrl is not
+//               available, or the grid really is served from a custom domain,
+//               the code can be stored under that domain ("store.echoesblue.com=
+//               CODE"); the key format already allows dots. discountCandidates
+//               now logs which hosts it considered.
 // @author       You
+// @match        *://*.bandcamp.com
 // @match        *://*.bandcamp.com/music
 // @match        *://*.bandcamp.com/album/*
 // @match        *://*.bandcamp.com/track/*
@@ -359,7 +413,7 @@
     // ── Constants ────────────────────────────────────────────────────────────────
 
     // Keys that belong to one run, and so to one tab (see the tab-state
-    // section): QUEUE … RELOAD and the STAT_* keys.
+    // section): QUEUE … RELOAD, GRID_HOST and the STAT_* keys.
     const QUEUE_KEY     = 'bc_cart_queue';
     const ACTIVE_KEY    = 'bc_cart_active';
     const TOTAL_KEY     = 'bc_cart_total';
@@ -370,13 +424,14 @@
     const SYNC_KEY      = 'bc_cart_sync';
     const DISCOG_KEY    = 'bc_cart_discog_paused';
     const RELOAD_KEY    = 'bc_cart_after_reload';
+    const GRID_HOST_KEY = 'bc_cart_grid_host';   // host of the grid the run started from (v7.83)
 
     // Shared by all tabs, deliberately: settings and a cache.
     const DELAY_KEY     = 'bc_cart_delay';
     const MAX_PRICES_KEY    = 'bc_cart_max_prices';  // { "GBP": 20, … } (see getMaxPrices)
     const MAX_PRICE_KEY_OLD = 'bc_cart_max_price';   // v7.70 and earlier: deleted
     const DISCOUNTS_KEY = 'bc_cart_discount_codes';  // { "affin": "2026", … } (see getAllCodes)
-    const GRID_KEY      = 'bc_cart_grid_cache2';   // { "<music URL>": { time, urls, titles } }
+    const GRID_KEY      = 'bc_cart_grid_cache2';   // { "<music URL>": { time, urls, titles, host } }
     const GRID_KEY_OLD  = 'bc_cart_grid_cache';    // v7.64 and earlier: one grid only
     const DELAY_DEFAULT = 1500;
 
@@ -395,7 +450,7 @@
 
     const RUN_KEYS = [
         QUEUE_KEY, ACTIVE_KEY, TOTAL_KEY, NEXT_KEY, CARTCOUNT_KEY, CARTIDS_KEY, SUBTOTAL_KEY,
-        SYNC_KEY, DISCOG_KEY, RELOAD_KEY,
+        SYNC_KEY, DISCOG_KEY, RELOAD_KEY, GRID_HOST_KEY,
         STAT_ADDED, STAT_OWNED, STAT_NODIG, STAT_FAILED, STAT_FREE, STAT_EXPENSIVE,
     ];
 
@@ -516,10 +571,16 @@
     // example {"affin":"2026"}. The key is the part before ".bandcamp.com", or
     // the whole host for a custom domain. A code stays in force until it is
     // removed. For each release, discountCandidates() lists the codes to try,
-    // most specific first: the code for the release's own host, then the code
-    // for the page's label (the host of its "back to / more from" link). The
-    // object is read afresh for every release, so an edit made in the Storage
-    // tab takes effect on the next release of a run in progress.
+    // most specific first: the code for the release's own host, then (v7.83) the
+    // code for the host of the grid that the run was started from (saved in
+    // GRID_HOST_KEY), then the code for the page's label (the host of its "back
+    // to / more from" link). The object is read afresh for every release, so an
+    // edit made in the Storage tab takes effect on the next release of a run in
+    // progress.
+    //
+    // Why the grid host is kept (v7.83): the back-link may point to a custom
+    // domain (https://store.echoesblue.com/), whose key never matches the
+    // "echoesblue" entry. The host of the grid that the user actually chose does.
 
     function hostKey(h) {
         return String(h || '').trim().toLowerCase().replace(/\.bandcamp\.com$/, '');
@@ -565,21 +626,28 @@
     }
 
     // The codes to try for this page, most specific first, without repeats:
-    // [{ key, code, why }]. "release" is the page's own host; "label" is the
-    // host of the page's back-link to the label's /music page.
-    function discountCandidates() {
-        var codes = getAllCodes(), out = [];
+    // [{ key, code, why }]. "release" is the page's own host; "grid" (v7.83) is
+    // the host of the grid the run was started from; "label" is the host of the
+    // page's back-link to the label's /music page. useGrid = false leaves the
+    // grid out (used for the discography link, which is not part of a run).
+    function discountCandidates(useGrid) {
+        var codes = getAllCodes(), out = [], considered = [];
         function add(host, why) {
-            var key  = hostKey(host);
+            var key = hostKey(host);
+            if (!key) return;
+            considered.push(why + '=' + key);
             var code = codes[key];
             if (!code || out.some(function (c) { return c.code === code; })) return;
             out.push({ key: key, code: code, why: why });
         }
         add(location.hostname, 'release');
+        if (useGrid !== false) add(stGet(GRID_HOST_KEY, ''), 'grid');
         var a = document.querySelector('.back-to-label-link');
         if (a && a.href) {
             try { add(new URL(a.href).hostname, 'label'); } catch (_) {}
         }
+        log('discountCandidates: hosts considered: ' + (considered.join(', ') || '(none)') +
+            ' → ' + out.length + ' code(s)');
         return out;
     }
 
@@ -591,7 +659,7 @@
     // ── Logging ──────────────────────────────────────────────────────────────────
 
     function log(msg) {
-        console.log('[BC-Cart v7.80] ' + msg);
+        console.log('[BC-Cart v7.83] ' + msg);
         // Remember why the in-place side-cart update failed (shown after a
         // fallback reload).
         var m = /^(?:updateSideCartInPlace: |refreshSideCart: the in-place update threw: )(.*)$/.exec(msg);
@@ -751,7 +819,8 @@
                     'Discount code per artist or label subdomain, for example:\n' +
                     'affin=2026, joachimspieth=SPRING\n\n' +
                     'For each release the code for its own subdomain is tried ' +
-                    'first, then the code for the page\'s label. A code stays in ' +
+                    'first, then the code for the grid the run was started from, ' +
+                    'then the code for the page\'s label. A code stays in ' +
                     'force until you delete its entry here.\n' +
                     'A code cannot contain spaces, commas or semicolons. ' +
                     'Empty = no codes.',
@@ -926,17 +995,6 @@
             return okA;
         }
 
-        // A discography bundle (v7.80). Building its row by hand would need the
-        // layout of a bundle row in the side cart, which has not been observed,
-        // and a wrong guess would show a broken row. Returning false makes
-        // refreshSideCart reload the page once (the banner is restored), after
-        // which Bandcamp draws the side cart itself. (A full-cart reply, above,
-        // is handled for a bundle as for any other item.)
-        if (typeCode === 'b') {
-            log('updateSideCartInPlace: discography row not built in place (row layout not observed)');
-            return false;
-        }
-
         // ── Incremental reply: add the row and update the summary ──
         if (reply.id == null || !reply.currency) {
             log('updateSideCartInPlace: the reply has no row id or currency: ' +
@@ -971,12 +1029,31 @@
                 discount_type: null,
                 url:           tb.url,
                 art_id:        tb.artId,
+                tralbum_count: tb.releases || undefined,
                 is_paypalable: true,
                 local_id:      '' + Math.random(),
             }, before > 0);
 
             var row = sc.cart_items[sc.cart_items.length - 1];
             if (row && row.el && !row.el.id) row.el.id = 'sidecart_item_' + reply.id;
+            if (typeCode === 'b' && row && row.el) fixBundleRowCount(row.el, tb.releases);
+
+            // A bundle's row layout has not been observed: check what was drawn,
+            // and fall back to the reload (which shows Bandcamp's own row) if
+            // it looks wrong.
+            if (typeCode === 'b') {
+                var rowEl  = row && row.el;
+                var rowTxt = rowEl ? rowEl.textContent.toLowerCase() : '';
+                log('updateSideCartInPlace: bundle row HTML: ' +
+                    (rowEl ? rowEl.outerHTML.replace(/\s+/g, ' ').substring(0, 1200) : '(none)'));
+                var t = String(tb.title  || '').toLowerCase();
+                var a = String(tb.artist || '').toLowerCase();
+                if (!rowEl || !rowEl.isConnected || !rowTxt.trim() ||
+                    !((t && rowTxt.indexOf(t) >= 0) || (a && rowTxt.indexOf(a) >= 0))) {
+                    log('updateSideCartInPlace: bundle row looks wrong');
+                    return false;
+                }
+            }
             if (before === 0) sc.show_cart(true, false);
         }
 
@@ -1581,9 +1658,13 @@
 
     // ── Grid URL fetcher ─────────────────────────────────────────────────────────
     //
-    // callback(urls, origin, titles): urls is the ordered list of release URLs,
-    // titles maps URL → release title (best effort; may lack entries). On
-    // failure the callback receives (null, null, {}).
+    // callback(urls, origin, titles, host): urls is the ordered list of release
+    // URLs, titles maps URL → release title (best effort; may lack entries), and
+    // host (v7.83) is the host that the grid's address resolved to after any
+    // redirects (resp.finalUrl), for example "echoesblue.bandcamp.com" for
+    // https://store.echoesblue.com/music. It falls back to the requested host
+    // when the userscript manager gives no final URL. On failure the callback
+    // receives (null, null, {}).
     //
     // The URLs are kept exactly as the grid gives them. A release by another
     // artist may be listed under that artist's custom domain; such entries are
@@ -1651,8 +1732,11 @@
                     }
                 }
 
-                log('fetchGridUrls: total ' + urls.length + ' release(s)');
-                callback(urls, gridOrigin, titles);
+                // The host that the grid really lives at (v7.83).
+                var finalHost = '';
+                try { finalHost = new URL(resp.finalUrl || musicUrl).hostname; } catch (_) {}
+                log('fetchGridUrls: total ' + urls.length + ' release(s); host ' + finalHost);
+                callback(urls, gridOrigin, titles, finalHost);
             },
             onerror: function () {
                 log('fetchGridUrls: network error');
@@ -1666,8 +1750,10 @@
     // /music URL, each reused for GRID_TTL_MS; at most GRID_MAX_ENTRIES are
     // kept. A cached grid that does not contain mustContain (a normalised URL;
     // compared with findRelease) is refetched, unless it was fetched within the
-    // last 15 seconds. Concurrent callers for the same grid share one request;
+    // last 15 seconds. An entry without a "host" (written by v7.82 or earlier)
+    // is refetched. Concurrent callers for the same grid share one request;
     // requests for different grids proceed independently.
+    // callback(urls, origin, titles, host): see fetchGridUrls.
     var gridPending = {};
 
     function readGridCache() {
@@ -1680,12 +1766,13 @@
     function loadGrid(musicUrl, mustContain, callback) {
         var hit = readGridCache()[musicUrl];
         if (hit && Array.isArray(hit.urls) && hit.urls.length &&
+            typeof hit.host === 'string' &&
             Date.now() - hit.time < GRID_TTL_MS &&
             (Date.now() - hit.time < 15000 || !mustContain ||
              findRelease(hit.urls, mustContain) >= 0)) {
             log('loadGrid: using cached grid ' + musicUrl + ' (' + hit.urls.length +
                 ' releases, ' + Math.round((Date.now() - hit.time) / 1000) + ' s old)');
-            callback(hit.urls, new URL(musicUrl).origin, hit.titles || {});
+            callback(hit.urls, new URL(musicUrl).origin, hit.titles || {}, hit.host);
             return;
         }
 
@@ -1696,7 +1783,7 @@
 
         var pending = { callbacks: [callback] };
         gridPending[musicUrl] = pending;
-        fetchGridUrls(musicUrl, function (urls, origin, titles) {
+        fetchGridUrls(musicUrl, function (urls, origin, titles, finalHost) {
             delete gridPending[musicUrl];
             if (urls && urls.length) {
                 try {
@@ -1705,6 +1792,7 @@
                         time:   Date.now(),
                         urls:   urls,
                         titles: titles || {},
+                        host:   finalHost || '',
                     };
                     // Drop expired entries, then keep only the newest few.
                     var keep = Object.keys(cache).filter(function (k) {
@@ -1717,7 +1805,7 @@
                     GM_setValue(GRID_KEY, JSON.stringify(pruned));
                 } catch (e) { log('loadGrid: could not cache grid: ' + e); }
             }
-            pending.callbacks.forEach(function (cb) { cb(urls, origin, titles || {}); });
+            pending.callbacks.forEach(function (cb) { cb(urls, origin, titles || {}, finalHost || ''); });
         });
     }
 
@@ -2037,9 +2125,10 @@
         });
     }
 
-    // Tries the candidates in order (release host first, then label host).
-    // Resolves the first accepted code, as lookupDiscount does, with the
-    // candidate's key and kind added, or null if none is accepted.
+    // Tries the candidates in order (release host, then grid host, then label
+    // host: see discountCandidates). Resolves the first accepted code, as
+    // lookupDiscount does, with the candidate's key and kind added, or null if
+    // none is accepted.
     async function resolveDiscount(tb, candidates) {
         for (var i = 0; i < candidates.length; i++) {
             log('discount: trying the code for "' + candidates[i].key + '" (' + candidates[i].why + ')');
@@ -2110,15 +2199,32 @@
         };
     }
 
-    // The sequence-number check (v7.75). Bandcamp's sync_num rises by exactly
-    // one for every change made to the cart (add or delete), by whichever tab
-    // or page makes it. This script's own requests are one change each, so a
-    // reply whose sync_num is more than one above the previous reply's means
-    // that something else changed the cart in between. Unlike the total, this
-    // does not depend on prices or currencies. The first reply of a run only
-    // sets the baseline. Returns a finding, or null (and then stores the new
-    // number at once).
-    function checkSyncNum(newSync) {
+    // Row ids of cart rows that already hold this item (v7.82). Re-adding an item
+    // makes Bandcamp delete the old row and create a new one at the end: the old
+    // id vanishes and sync_num rises by 2. Read from the page's Sidecart, which
+    // was loaded with the page and so reflects the cart just before this add.
+    function rowsHoldingItem(typeCode, itemId) {
+        var ids = [];
+        try {
+            var sc = pageWin().Sidecart;
+            if (sc && Array.isArray(sc.cart_items)) {
+                sc.cart_items.forEach(function (i) {
+                    if (i && i.id != null &&
+                        String(i.item_type) === typeCode &&
+                        String(i.item_id) === String(itemId) &&
+                        ids.indexOf(String(i.id)) < 0) ids.push(String(i.id));
+                });
+            }
+        } catch (e) { log('rowsHoldingItem: ' + e); }
+        if (ids.length) log('rowsHoldingItem: item already in the cart, row id(s) ' + ids.join(', '));
+        return ids;
+    }
+
+    // The sequence-number check (v7.75). sync_num rises by one per change to the
+    // cart. "allowed" (v7.82) is the number of extra changes that this script's
+    // own add legitimately caused (one delete per replaced row).
+    function checkSyncNum(newSync, allowed) {
+        allowed = allowed || 0;
         var n = parseInt(newSync, 10);
         if (isNaN(n)) {
             log('addToCart: the reply has no sync_num; the sequence check is skipped');
@@ -2126,9 +2232,9 @@
         }
         var prev = parseInt(stGet(SYNC_KEY, ''), 10);
         log('addToCart: sequence check: previous sync_num ' +
-            (isNaN(prev) ? 'n/a' : prev) + ', now ' + n);
-        if (!isNaN(prev) && n > prev + 1) {
-            var missed = n - prev - 1;
+            (isNaN(prev) ? 'n/a' : prev) + ', now ' + n + ', allowed extra ' + allowed);
+        if (!isNaN(prev) && n > prev + 1 + allowed) {
+            var missed = n - prev - 1 - allowed;
             return {
                 text:   'the cart\'s sequence number went from ' + prev + ' to ' + n +
                         ', which means that ' + missed + ' change' +
@@ -2141,38 +2247,9 @@
         return null;
     }
 
-    // addToCart validates the server's reply. "disc" (v7.78) is an accepted
-    // discount ({ id, type, … } from lookupDiscount) or absent; it adds
-    // discount_id and discount_type to the request, as the buy dialog's own
-    // request has them, and tb.minPrice must then already be the discounted
-    // price (see processPage). Bandcamp answers req=add in two shapes:
-    //
-    //   A. Full-cart reply ("resync":true, cart_data{state,sync_num,items[…]}).
-    //      Checked as follows:
-    //        - cart_data.items must be a non-empty array, otherwise the cart
-    //          is blank                                      → wiped:true
-    //        - a row id that was in the cart after the previous add and is
-    //          missing now (v7.74: an item was removed elsewhere): the reply
-    //          is still ok but carries "drop"
-    //        - the item just added must be present        → else wiped:false
-    //
-    //   B. Incremental reply (id, sync_num, subtotal; no cart_data). This is a
-    //      normal success. It lists no items, so the only available check is the
-    //      running cart total (subtotal + additional_contribution_total; the
-    //      latter carries the payment for name-your-price releases with a zero
-    //      minimum): 0 or below means a blank cart → wiped:true. A total that
-    //      has not risen by this release's price (v7.74) is still ok (the
-    //      release was added) but carries "drop": an item was probably removed
-    //      elsewhere. For a discounted add (v7.78), a total that has risen by
-    //      MORE than the discounted price is reported as "priceWarning".
-    //
-    //   In both shapes (v7.75) the reply's sync_num must be exactly one above
-    //   that of the previous reply (see checkSyncNum); otherwise the reply
-    //   carries "drop" as well.
-    //
-    // Any other shape is a failed release (wiped:false), not a wipe.
     async function addToCart(tb, itemIso, disc) {
         var typeCode = itemTypeCode(tb.itemType);
+        var replaced = rowsHoldingItem(typeCode, tb.itemId);   // before the request
 
         var result = await cartRequest([
             'req=add',
@@ -2207,15 +2284,18 @@
                     reason: 'the server returned a cart containing no items',
                 };
             }
-            // The comparison is of row ids, not of counts. A count that is "not
-            // lower than before" proves nothing: removing one item elsewhere
-            // and adding this release leaves the count unchanged. Nothing is
-            // stored until the user has decided (drop.accept; see processPage).
             var prevIds = [];
             try { prevIds = JSON.parse(stGet(CARTIDS_KEY, '[]')); } catch (_) {}
             if (!Array.isArray(prevIds)) prevIds = [];
             var nowIds  = items.map(function (it) { return String(it.id); });
-            var goneIds = prevIds.filter(function (id) { return nowIds.indexOf(id) < 0; });
+            var allGone = prevIds.filter(function (id) { return nowIds.indexOf(id) < 0; });
+            // Rows that vanished because this add replaced them are expected.
+            var replacedGone = allGone.filter(function (id) { return replaced.indexOf(id) >= 0; });
+            var goneIds      = allGone.filter(function (id) { return replaced.indexOf(id) < 0; });
+            if (replacedGone.length) {
+                log('addToCart: row id(s) ' + replacedGone.join(', ') +
+                    ' were replaced by this add (item was already in the cart); not a removal');
+            }
             var idDrop = null;
             if (goneIds.length) {
                 idDrop = {
@@ -2231,7 +2311,8 @@
                 stSet(CARTIDS_KEY, JSON.stringify(nowIds));
                 stSet(CARTCOUNT_KEY, itemCount);
             }
-            var syncDropA = checkSyncNum(cd.sync_num != null ? cd.sync_num : reply.sync_num);
+            var syncDropA = checkSyncNum(cd.sync_num != null ? cd.sync_num : reply.sync_num,
+                                         replacedGone.length);
             var dropA = combineDrops([idDrop, syncDropA]);
             log('addToCart: full-cart reply; cart now holds ' + itemCount + ' item(s)');
 
@@ -2260,9 +2341,6 @@
         }
 
         // ── Shape B: incremental reply ──
-        // The cart total is the subtotal plus any "additional contribution".
-        // Name-your-price releases with a zero minimum are reported with a
-        // subtotal of 0 and the amount paid in additional_contribution_total.
         var subtotal = parseFloat(reply.subtotal);
         if (reply.id != null && reply.sync_num != null && !isNaN(subtotal)) {
             var contribution = parseFloat(reply.additional_contribution_total);
@@ -2279,17 +2357,6 @@
                 };
             }
 
-            // A lower total is not a failure: an item may have been removed
-            // elsewhere (another tab). The baseline is moved only when the user
-            // has decided (drop.accept; see processPage).
-            //
-            // The total must have risen by this release's price. Merely "not
-            // lower than before" proves nothing: removing a £7 item elsewhere
-            // and adding a £9 release leaves the total higher. The price is
-            // added only when the item's currency is the cart's, since
-            // otherwise the cart converts it; then only a plain fall is caught.
-            // (That is why the sequence number is checked too: see
-            // checkSyncNum.)
             var cur = reply.currency ? reply.currency + ' ' : '';
             var sameCur = !!itemIso && !!reply.currency &&
                 String(itemIso).toUpperCase() === String(reply.currency).toUpperCase();
@@ -2298,9 +2365,13 @@
                 tb.minPrice.toFixed(2) + ' ' + (itemIso || '?') + ', cart currency ' +
                 (reply.currency || '?') + ', expected at least ' +
                 (isNaN(expected) ? 'n/a' : expected.toFixed(2)) + ', actual ' +
-                cartTotal.toFixed(2) + ', sync_num ' + reply.sync_num);
+                cartTotal.toFixed(2) + ', sync_num ' + reply.sync_num +
+                (replaced.length ? ' (replacement: total check skipped)' : ''));
             var totalDrop = null;
-            if (!isNaN(prevSub) && cartTotal < expected - (sameCur ? 0.015 : 0.005)) {
+            // A replacement removes the old row's price, which is unknown here, so
+            // the total cannot be predicted; the sequence check still applies.
+            if (!replaced.length && !isNaN(prevSub) &&
+                cartTotal < expected - (sameCur ? 0.015 : 0.005)) {
                 totalDrop = {
                     text:   sameCur
                         ? 'the cart total is ' + cur + cartTotal.toFixed(2) + ', but it was ' +
@@ -2315,35 +2386,30 @@
                 stSet(SUBTOTAL_KEY, cartTotal);
             }
 
-            // A discounted add whose total rose by more than the discounted
-            // price: the discount may not have been applied. Checkable only
-            // when the currencies match and there is a previous total.
             var priceWarning = '';
-            if (disc && sameCur && !isNaN(prevSub) && cartTotal > prevSub + tb.minPrice + 0.015) {
+            if (disc && sameCur && !isNaN(prevSub) && !replaced.length &&
+                cartTotal > prevSub + tb.minPrice + 0.015) {
                 priceWarning = 'the cart total rose by ' + cur + (cartTotal - prevSub).toFixed(2) +
                                ', not by the discounted ' + cur + tb.minPrice.toFixed(2) +
                                ' — the discount may not have been applied';
                 log('addToCart: WARNING — ' + priceWarning);
             }
 
-            var syncDropB = checkSyncNum(reply.sync_num);
-            // Row ids are tracked here too, so that a later full-cart reply can
-            // be compared with them.
-            if (reply.id != null) {
-                var idsB = [];
-                try { idsB = JSON.parse(stGet(CARTIDS_KEY, '[]')); } catch (_) {}
-                if (!Array.isArray(idsB)) idsB = [];
-                if (idsB.indexOf(String(reply.id)) < 0) idsB.push(String(reply.id));
-                stSet(CARTIDS_KEY, JSON.stringify(idsB));
-            }
+            var syncDropB = checkSyncNum(reply.sync_num, replaced.length);
+            // Track row ids so a later full-cart reply can be compared; the
+            // replaced rows no longer exist, so they are dropped from the list.
+            var idsB = [];
+            try { idsB = JSON.parse(stGet(CARTIDS_KEY, '[]')); } catch (_) {}
+            if (!Array.isArray(idsB)) idsB = [];
+            idsB = idsB.filter(function (id) { return replaced.indexOf(id) < 0; });
+            if (idsB.indexOf(String(reply.id)) < 0) idsB.push(String(reply.id));
+            stSet(CARTIDS_KEY, JSON.stringify(idsB));
 
             log('addToCart: incremental reply; cart row id=' + reply.id +
                 ' sync_num=' + reply.sync_num + ' subtotal=' + subtotal +
                 ' additional_contribution_total=' + contribution +
                 ' → cart total=' + cartTotal);
 
-            // The reply's "currency" is the cart's display currency, not the
-            // item's, so it is deliberately not returned as cartCurrency.
             return { ok: true, parsed: reply, libraryMin: tb.minPrice,
                      cartCurrency: '', drop: combineDrops([totalDrop, syncDropB]),
                      priceWarning: priceWarning };
@@ -2480,6 +2546,39 @@
         return walk(W.TralbumData, 0) || walk(blob, 0);
     }
 
+    // Count and artist as the page words them: "Get all 9 Sam Fribush releases…"
+    // (the artist's real capitalisation; data-tralbum may hold it in capitals).
+    function readBundleText() {
+        var li = findDiscographyItem();
+        var t  = li ? li.textContent.replace(/\s+/g, ' ') : '';
+        var m  = t.match(/\bget\s+all\s+(\d[\d,]*)\s+(.+?)\s+releases\b/i);
+        if (m) return { count: Number(m[1].replace(/,/g, '')), artist: m[2].trim() };
+        var c  = t.match(/(\d[\d,]*)\s*releases/i);
+        return { count: c ? Number(c[1].replace(/,/g, '')) : 0, artist: '' };
+    }
+
+    // Fallback: fills in the number if the drawn row reads "( releases)".
+    function fixBundleRowCount(el, n) {
+        if (!el || !(n > 0) || !/\(\s*releases\)/i.test(el.textContent)) return;
+        var w = document.createTreeWalker(el, NodeFilter.SHOW_TEXT), nd;
+        while ((nd = w.nextNode())) {
+            if (/\(\s*releases\)/i.test(nd.nodeValue)) {
+                nd.nodeValue = nd.nodeValue.replace(/\(\s*releases\)/i, '(' + n + ' releases)');
+                return;
+            }
+        }
+        // The number may sit in its own empty element between "(" and " releases)".
+        var all = el.querySelectorAll('*');
+        for (var i = 0; i < all.length; i++) {
+            var e = all[i], p = e.previousSibling, nx = e.nextSibling;
+            if (!e.firstElementChild && !e.textContent.trim() &&
+                ((p && /\(\s*$/.test(p.textContent)) || (nx && /^\s*releases\)/i.test(nx.textContent)))) {
+                e.textContent = String(n);
+                return;
+            }
+        }
+    }
+
     // The bundle in the shape that lookupDiscount, addToCart and the side-cart
     // code expect of a release (compare getTralbumData), or null. The price is
     // the bundle's own: minimum_price, else set_price. The currency is the
@@ -2499,16 +2598,21 @@
         var iso   = String((seller && seller.currency) || base.currency || '').toUpperCase();
         var price = Number(b.minimum_price) > 0 ? Number(b.minimum_price) : Number(b.set_price);
         log('discography: bundle ' + b.id + ', price ' + price + ' ' + iso + ', seller ' + b.selling_band_id);
+        var pg = readBundleText();
+        var n  = Number(b.tralbum_count) || pg.count || 0;
         return { itemType: 'bundle', itemId: b.id, bandId: base.bandId, minPrice: price,
                  isNYP: false, currency: iso, title: b.title || 'full digital discography',
-                 artist: base.artist, url: base.url, artId: b.art_id || null,
-                 releases: b.tralbum_count || 0 };
+                 artist: pg.artist || base.artist, url: base.url,
+                 artId: b.art_id || base.artId || null,
+                 releases: n };
     }
 
     // Adds the discography to the cart; resolves { ok, text }. The rules are
-    // those of processPage for a single release: the code for the page's own
-    // host is tried first, then the label's (discountCandidates); the price
-    // limit is compared with the discounted price; the reply is checked by
+    // those of processPage for a single release, except that the price limit
+    // is NOT applied: it is a per-release limit, and a discography's price is
+    // not comparable with it. The code for the page's own host is tried first,
+    // then the label's (discountCandidates; v7.83: without the saved grid host,
+    // since this is not part of a run); the reply is checked by
     // addToCart. Differences: there is no queue, no statistics and no
     // discography warning, and the outcome is shown in a banner. It refuses
     // while a run is active in this tab, because it resets the cart-tracking
@@ -2521,16 +2625,11 @@
 
         // Discount code. Unlike processPage, nothing is added at the full price
         // here when ADD_AT_FULL_PRICE_IF_CODE_FAILS is false.
-        var cands = discountCandidates();
+        var cands = discountCandidates(false);
         var disc  = cands.length ? await resolveDiscount(tb, cands) : null;
         if (cands.length && !disc && !ADD_AT_FULL_PRICE_IF_CODE_FAILS)
             return { ok: false, text: 'Not added: no discount code was accepted.' };
-        if (disc) tb.minPrice = disc.price;   // what is sent and compared with the limit
-
-        var limit = getLimitFor(iso);
-        if (limit && tb.minPrice >= limit)
-            return { ok: false, text: 'Not added: ' + iso + ' ' + tb.minPrice.toFixed(2) +
-                                      ' is at or over your limit of ' + limit + '.' };
+        if (disc) tb.minPrice = disc.price;   // the price that is sent
 
         // Cleared before and after: a baseline from an earlier add (which may
         // have been a different cart state) must not be compared with this
@@ -3009,12 +3108,13 @@
             (/^[A-Z]{3}$/.test(tb.currency || '') ? tb.currency : '') || ''
         ).toUpperCase();
 
-        // Discount code (v7.78). If a code is set for this release's host or for
-        // the page's label, Bandcamp is asked (lookupDiscount) whether it is
-        // valid for this release; the first accepted one wins. This comes
-        // before the price limit, which must be compared with the DISCOUNTED
-        // price. If no code is accepted, the release is added at the full price
-        // or counted as failed, as ADD_AT_FULL_PRICE_IF_CODE_FAILS says.
+        // Discount code (v7.78). If a code is set for this release's host, for
+        // the grid that the run was started from (v7.83) or for the page's
+        // label, Bandcamp is asked (lookupDiscount) whether it is valid for
+        // this release; the first accepted one wins. This comes before the
+        // price limit, which must be compared with the DISCOUNTED price. If no
+        // code is accepted, the release is added at the full price or counted
+        // as failed, as ADD_AT_FULL_PRICE_IF_CODE_FAILS says.
         var discount = null;
         var candidates = discountCandidates();
         if (candidates.length) {
@@ -3195,7 +3295,7 @@
 
     // ── Phase 1: /music page ─────────────────────────────────────────────────────
 
-    if (path === '/music') {
+    if (path === '/music' || path === '') {
         waitForElement('#music-grid').then(function (grid) {
 
             function readLocalGridUrls() {
@@ -3240,6 +3340,10 @@
                 stSet(NEXT_KEY,     urls2[0]);
                 resetCartTracking();
                 resetStats();
+                // The grid the run starts from: its host's discount code is
+                // tried after the release's own (see discountCandidates).
+                stSet(GRID_HOST_KEY, location.hostname);
+                log('Grid host saved for the run: ' + location.hostname);
                 showBanner('▶ Queued ' + urls2.length + ' release(s). Starting…');
                 setTimeout(function () { location.href = urls2[0]; }, 800);
             });
@@ -3403,6 +3507,9 @@
     //     recognised.
     //   - The sentence goes below the digital item's own buy links (v7.72: the
     //     digital item is the one found by findDigitalItem, never a package).
+    //   - (v7.83) A "this and N following" run saves the host of the grid that
+    //     was chosen (GRID_HOST_KEY), for the discount code lookup. "just this"
+    //     saves none.
 
     waitForElement('li.buyItem').then(function () {
         var digitalItem = findDigitalItem();
@@ -3466,6 +3573,7 @@
         // active) or 'none' (link not shown).
         sources.forEach(function (s) {
             s.urls  = null;
+            s.host  = '';   // the host the grid resolved to (v7.83); set by the prefetch
             s.state = 'loading';
             s.link  = makeActionLink(followLinkText(s, null));
             setActionState(s.link, false, 'Loading the release list…');
@@ -3571,7 +3679,10 @@
         var here = normaliseUrl(location.href);
 
         sources.forEach(function (s) {
-            loadGrid(s.url, here, function (allUrls) {
+            loadGrid(s.url, here, function (allUrls, _origin, _titles, host) {
+                // Recorded before the "started" check: beginRun needs it even
+                // when the user clicked "just this" first (it is then unused).
+                s.host = host || '';
                 if (started) return;   // the user chose "just this" before the grid arrived
 
                 s.urls = allUrls || [];
@@ -3591,7 +3702,7 @@
 
                 var followCount = s.urls.length - idx - 1;
                 log('Phase 2b prefetch [' + s.kind + ']: idx=' + idx + ' of ' + s.urls.length +
-                    ' → followCount=' + followCount);
+                    ' → followCount=' + followCount + ', grid host "' + s.host + '"');
 
                 if (followCount < 1) {
                     s.state = 'none';
@@ -3690,6 +3801,17 @@
             stSet(TOTAL_KEY,  runTotal);
             resetCartTracking();
             resetStats();
+
+            // The grid that was chosen (v7.83): the host that its address
+            // resolved to after redirects, else the host of its address. Its
+            // discount code is tried after the release's own. "just this" has no
+            // grid, so any earlier value is removed.
+            var gridHost = '';
+            if (source) {
+                try { gridHost = source.host || new URL(source.url).hostname; } catch (_) {}
+            }
+            if (gridHost) stSet(GRID_HOST_KEY, gridHost); else stDel(GRID_HOST_KEY);
+            log('Phase 2b: grid host for discount codes: ' + (gridHost || '(none)'));
 
             if (queueRest.length === 0) {
                 log('Phase 2b: single-release run' +
