@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      7.55
+// @version      7.56
 // @description  Queues every digital release on a Bandcamp /music page and POSTs
 //               each directly to the Bandcamp cart API — no modal interaction
 //               except for NYP releases, where the modal is opened briefly to
@@ -26,21 +26,27 @@
 //               An Abort button is shown during queue processing.
 //               On individual album/track pages a line is injected directly
 //               below the "Buy Digital Album / Send as Gift" links:
-//               "Add [only this], or [this and the n following releases], to
-//               cart". The first link adds just this release (it does not need
-//               the grid). The second fetches the correct /music grid — using
-//               the label's Bandcamp host when a "More from <Label>"
-//               (.back-to-label-link) anchor is present, otherwise the
-//               artist's own host — then queues the current release plus all
-//               following ones. If the current release is not in that grid (or
-//               the grid cannot be read), only the first link is offered, with
-//               an amber note explaining why. When the work on this page is
-//               finished, the line reports the outcome.
+//               "🛒 Add [just this], or [this and N following items] to cart".
+//               (The wording is kept short so that the line does not wrap, even
+//               when N has three or more digits.) The first link adds just
+//               this release (it does not need the grid). The second fetches
+//               the correct /music grid — using the label's Bandcamp host when
+//               a "More from <Label>" (.back-to-label-link) anchor is present,
+//               otherwise the artist's own host — then queues the current
+//               release plus all following ones. The second link shows "…" in
+//               place of N until the grid has loaded, and reads "this and 1
+//               following item" when only one follows. When nothing follows,
+//               the sentence becomes "🛒 Add [this release] to cart". If the
+//               current release is not in that grid (or the grid cannot be
+//               read), only the first link is offered, with an amber note
+//               explaining why. When the work on this page is finished, the
+//               line reports the outcome (for example "✅ Added to the cart.").
 //               Grid URLs are read by merging server-rendered <li> anchors
 //               (first ~16, in correct grid order) with the data-client-items
 //               JSON attribute on <ol#music-grid> (remaining releases).
-//               Both the /music button and the following-releases link display
-//               exact release counts before being clicked.
+//               The /music button displays the exact release count before being
+//               clicked, and the "following items" link displays the exact
+//               number of items that follow.
 //               The banner shows "X of Y" progress during a run.
 //               The delay between releases is adjustable via the Tampermonkey
 //               menu (persisted with GM_setValue).
@@ -91,6 +97,10 @@
 //               discography warning (the page's own offer is visible beside
 //               the link); the sentence is replaced by an outcome message
 //               when the work on the page is finished.
+//               v7.56: the sentence is shortened so that it does not wrap when
+//               the count has three or more digits: the links now read "just
+//               this" and "this and N following items" ("item" when N is 1).
+//               Tooltips, menu commands and banners still say "release(s)".
 // @author       You
 // @match        *://*.bandcamp.com/music
 // @match        *://*.bandcamp.com/album/*
@@ -152,7 +162,7 @@
 
     // ── Logging ──────────────────────────────────────────────────────────────────
 
-    function log(msg) { console.log('[BC-Cart v7.55] ' + msg); }
+    function log(msg) { console.log('[BC-Cart v7.56] ' + msg); }
     function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
 
     // ── Stat helpers ─────────────────────────────────────────────────────────────
@@ -1266,8 +1276,8 @@
     // Two links are placed inside the release title element, one before the
     // title text and one after it, so that the user can step through the
     // /music grid by hand. "Previous" is the entry before this release in the
-    // grid, "next" the entry after it (the same direction as "Following
-    // Releases"). Each is a real <a href>, so middle-click opens a new tab.
+    // grid, "next" the entry after it (the same direction as the "following
+    // items" link). Each is a real <a href>, so middle-click opens a new tab.
     // They are greyed out until the grid is known, at either end of the grid,
     // and when this page is not in the grid.
 
@@ -1372,7 +1382,7 @@
     // ── Core page processor ──────────────────────────────────────────────────────
     //
     // progress = { idx, total, singleAdd }. singleAdd is true when the user
-    // chose "only this": the discography warning box and its pause are then
+    // chose "just this": the discography warning box and its pause are then
     // skipped, because the page's own offer is visible beside the link.
     // The function resolves once this page has been handled (the hand-off to
     // the next release, if any, is only scheduled at that point).
@@ -1666,18 +1676,22 @@
     //
     // One sentence with two links, placed below the buy links:
     //
-    //   Add [only this], or [this and the n following releases], to cart
+    //   🛒 Add [just this], or [this and N following items] to cart
     //
-    //   - "only this" starts a one-release run at once; it does not need the
+    //   - "just this" starts a one-release run at once; it does not need the
     //     grid.
-    //   - "this and the n following releases" needs the grid, and stays greyed
-    //     out until it has loaded.
+    //   - "this and N following items" needs the grid, and stays greyed out
+    //     (with "…" in place of N) until it has loaded. It reads "1 following
+    //     item" when only one follows.
     //   - If there is nothing following (last release, release not in the grid,
     //     grid unreadable) the second link is removed and the first reads
     //     "this release". When the release is not in the grid, or the grid
     //     cannot be read, an amber note says so.
     //   - Once a link is clicked, the sentence is replaced by a status line,
     //     which is updated with the outcome when this page's work is finished.
+    //   - The wording is deliberately short ("items", not "releases") so that
+    //     the sentence stays on one line even when N has three or more digits.
+    //     Tooltips, menu commands and banners still say "release(s)".
 
     waitForElement('li.buyItem').then(function () {
         var digitalItem = findDigitalItem();
@@ -1723,9 +1737,9 @@
         }
 
         var lead       = makeText('🛒 Add ');
-        var linkOnly   = makeActionLink('only this');
+        var linkOnly   = makeActionLink('just this');
         var sep        = makeText(', or ');
-        var linkFollow = makeActionLink('this and the … following releases');
+        var linkFollow = makeActionLink('this and … following items');
         var tail       = makeText(' to cart');
 
         [lead, linkOnly, sep, linkFollow, tail].forEach(function (n) { row.appendChild(n); });
@@ -1800,7 +1814,7 @@
 
         // ── Prefetch the grid, to size the second link ──
         loadGrid(musicUrl, normaliseUrl(location.href), function (allUrls) {
-            if (started) return;   // the user chose "only this" before the grid arrived
+            if (started) return;   // the user chose "just this" before the grid arrived
 
             cachedUrls = allUrls || [];
 
@@ -1826,8 +1840,8 @@
             }
 
             linkFollow.textContent = followCount === 1
-                ? 'this and the 1 following release'
-                : 'this and the ' + followCount + ' following releases';
+                ? 'this and 1 following item'
+                : 'this and ' + followCount + ' following items';
             setActionState(linkFollow, true,
                 'Add this release and the ' + followCount +
                 ' after it in the grid to the cart.');
