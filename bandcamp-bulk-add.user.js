@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      7.53
+// @version      7.54
 // @description  Queues every digital release on a Bandcamp /music page and POSTs
 //               each directly to the Bandcamp cart API — no modal interaction
 //               except for NYP releases, where the modal is opened briefly to
@@ -24,18 +24,22 @@
 //                 4. cart_data.items[n].currency from a full-cart req=add reply
 //                 5. ISO_SYMBOLS fallback map
 //               An Abort button is shown during queue processing.
-//               On individual album/track pages a button is injected directly
-//               below the "Buy Digital Album / Send as Gift" links. It fetches
-//               the correct /music grid — using the label's Bandcamp host when
-//               a "More from <Label>" (.back-to-label-link) anchor is present,
-//               otherwise the artist's own host — then queues the current
-//               release plus all following ones. If the current release is not
-//               in that grid (or the grid cannot be read), only the current
-//               release is processed and an amber warning explains why.
+//               On individual album/track pages a line is injected directly
+//               below the "Buy Digital Album / Send as Gift" links:
+//               "Add [only this], or [this and the n following releases], to
+//               cart". The first link adds just this release (it does not need
+//               the grid). The second fetches the correct /music grid — using
+//               the label's Bandcamp host when a "More from <Label>"
+//               (.back-to-label-link) anchor is present, otherwise the
+//               artist's own host — then queues the current release plus all
+//               following ones. If the current release is not in that grid (or
+//               the grid cannot be read), only the first link is offered, with
+//               an amber note explaining why.
 //               Grid URLs are read by merging server-rendered <li> anchors
 //               (first ~16, in correct grid order) with the data-client-items
 //               JSON attribute on <ol#music-grid> (remaining releases).
-//               Both buttons display exact release counts before being clicked.
+//               Both the /music button and the following-releases link display
+//               exact release counts before being clicked.
 //               The banner shows "X of Y" progress during a run.
 //               The delay between releases is adjustable via the Tampermonkey
 //               menu (persisted with GM_setValue).
@@ -78,6 +82,10 @@
 //               the navigation buttons and the "from here" button. Release
 //               titles are read through releaseTitleText(), which ignores the
 //               navigation buttons.
+//               v7.54: the single "Add This + n Following Releases" button is
+//               replaced by one sentence with two links: "only this" (works
+//               at once, without the grid) and "this and the n following
+//               releases". Two menu commands match the two links.
 // @author       You
 // @match        *://*.bandcamp.com/music
 // @match        *://*.bandcamp.com/album/*
@@ -139,7 +147,7 @@
 
     // ── Logging ──────────────────────────────────────────────────────────────────
 
-    function log(msg) { console.log('[BC-Cart v7.53] ' + msg); }
+    function log(msg) { console.log('[BC-Cart v7.54] ' + msg); }
     function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
 
     // ── Stat helpers ─────────────────────────────────────────────────────────────
@@ -1633,30 +1641,89 @@
 
     injectNavButtons();
 
-    // ── Phase 2b: from-here mode ─────────────────────────────────────────────────
+    // ── Phase 2b: add-from-this-page actions ─────────────────────────────────────
+    //
+    // One sentence with two links, placed below the buy links:
+    //
+    //   Add [only this], or [this and the n following releases], to cart
+    //
+    //   - "only this" starts a one-release run at once; it does not need the
+    //     grid.
+    //   - "this and the n following releases" needs the grid, and stays greyed
+    //     out until it has loaded.
+    //   - If there is nothing following (last release, release not in the grid,
+    //     grid unreadable) the second link is removed and the first reads
+    //     "this release". When the release is not in the grid, or the grid
+    //     cannot be read, an amber note says so.
 
     waitForElement('li.buyItem').then(function () {
         var digitalItem = findDigitalItem();
         if (!digitalItem) return;
 
-        var btn = makeButton('🛒 Add This + … Following Releases to Cart');
-        btn.style.margin  = '10px 0 4px 0';
-        btn.disabled      = true;
-        btn.style.opacity = '0.6';
+        var musicUrl     = getMusicPageUrl();
+        var cachedUrls   = null;
+        var singleReason = null;   // set only when the grid forced a single-release run
+        var started      = false;
+
+        // ── The sentence ──
+        var row = document.createElement('div');
+        row.id = 'bc-bulk-actions';
+        Object.assign(row.style, {
+            margin:     '10px 0 4px 0',
+            fontSize:   '14px',
+            lineHeight: '1.7',
+        });
+
+        function makeText(text) {
+            var s = document.createElement('span');
+            s.textContent = text;
+            return s;
+        }
+
+        function makeActionLink(text) {
+            var a = document.createElement('a');
+            a.href = '#';
+            a.textContent = text;
+            Object.assign(a.style, {
+                fontWeight: '600',
+                cursor:     'pointer',
+            });
+            return a;
+        }
+
+        function setActionState(a, enabled, tip) {
+            a.dataset.enabled = enabled ? '1' : '0';
+            a.style.setProperty('color', enabled ? '#1da0c3' : '#999', 'important');
+            a.style.setProperty('text-decoration', enabled ? 'underline' : 'none', 'important');
+            a.style.cursor = enabled ? 'pointer' : 'default';
+            a.title = tip || '';
+        }
+
+        var lead       = makeText('🛒 Add ');
+        var linkOnly   = makeActionLink('only this');
+        var sep        = makeText(', or ');
+        var linkFollow = makeActionLink('this and the … following releases');
+        var tail       = makeText(' to cart');
+
+        [lead, linkOnly, sep, linkFollow, tail].forEach(function (n) { row.appendChild(n); });
+
+        setActionState(linkOnly, true, 'Add just this release to the cart.');
+        setActionState(linkFollow, false, 'Loading the release list…');
 
         var linksEl = digitalItem.querySelector('.buyItemLinks');
         if (linksEl) {
-            linksEl.insertAdjacentElement('afterend', btn);
+            linksEl.insertAdjacentElement('afterend', row);
         } else {
-            digitalItem.appendChild(btn);
+            digitalItem.appendChild(row);
         }
 
-        GM_registerMenuCommand('🛒 Add This + All Following Releases to Cart',
-            function () { btn.click(); });
-
-        var musicUrl     = getMusicPageUrl();
-        var cachedUrls   = null;
-        var singleReason = null;   // set when only this release will be processed
+        // Nothing follows this release (or the grid is unusable): show a
+        // single link, worded "this release".
+        function showOnlyThisLayout() {
+            linkOnly.textContent = 'this release';
+            sep.style.display        = 'none';
+            linkFollow.style.display = 'none';
+        }
 
         function describeSingleReason(allUrls) {
             if (allUrls && allUrls.length) {
@@ -1681,7 +1748,7 @@
                     lineHeight:   '1.4',
                     maxWidth:     '420px',
                 });
-                btn.insertAdjacentElement('afterend', note);
+                row.insertAdjacentElement('afterend', note);
             }
             note.textContent = '⚠️ ' + text;
         }
@@ -1705,9 +1772,10 @@
             note.textContent = '⚠️ This page offers the full digital discography' +
                 describeDiscographyOffer(offer) +
                 '. Adding releases individually may cost more than buying it.';
-            btn.insertAdjacentElement('afterend', note);
+            row.insertAdjacentElement('afterend', note);
         })();
 
+        // ── Prefetch the grid, to size the second link ──
         loadGrid(musicUrl, normaliseUrl(location.href), function (allUrls) {
             cachedUrls = allUrls || [];
 
@@ -1716,97 +1784,142 @@
             if (idx < 0) {
                 singleReason = describeSingleReason(cachedUrls);
                 log('Phase 2b prefetch: current release not found (grid size ' +
-                    cachedUrls.length + ') → single-release mode');
-                btn.textContent = '🛒 Add This Release Only to Cart';
-                showNote('Only this release will be processed because ' + singleReason + '.');
-            } else {
-                var followCount = cachedUrls.length - idx - 1;
-                log('Phase 2b prefetch: idx=' + idx +
-                    ' of ' + cachedUrls.length + ' → followCount=' + followCount);
-                btn.textContent = '🛒 Add This + ' + followCount + ' Following Releases to Cart';
+                    cachedUrls.length + ') → only-this layout');
+                showOnlyThisLayout();
+                showNote('Only this release can be added from this page because ' +
+                         singleReason + '.');
+                singleReason = null;   // the user has not chosen a run yet
+                return;
             }
 
-            btn.disabled      = false;
-            btn.style.opacity = '1';
+            var followCount = cachedUrls.length - idx - 1;
+            log('Phase 2b prefetch: idx=' + idx +
+                ' of ' + cachedUrls.length + ' → followCount=' + followCount);
+
+            if (followCount < 1) {
+                showOnlyThisLayout();
+                return;
+            }
+
+            linkFollow.textContent = followCount === 1
+                ? 'this and the 1 following release'
+                : 'this and the ' + followCount + ' following releases';
+            setActionState(linkFollow, true,
+                'Add this release and the ' + followCount +
+                ' after it in the grid to the cart.');
         });
 
-        btn.addEventListener('click', function () {
-            btn.disabled      = true;
-            btn.style.opacity = '0.6';
-            btn.textContent   = '⏳ Starting…';
+        // ── Starting a run ──
+        //
+        // single = true  → this release only (the user's explicit choice).
+        // single = false → this release plus those after it in the grid; if
+        //                  this release is not in the grid, falls back to this
+        //                  release only, with a warning.
+        function beginRun(allUrls, single) {
+            if (started) return;
+            started = true;
 
-            function startQueue(allUrls) {
-                var currentUrl = normaliseUrl(location.href);
-                var idx = (allUrls && allUrls.length) ? allUrls.indexOf(currentUrl) : -1;
-                log('Phase 2b click: currentUrl=' + currentUrl +
-                    ' idx=' + idx + ' total=' + (allUrls ? allUrls.length : 0));
+            row.textContent = '⏳ Working… progress is shown at the foot of the page.';
+            row.style.opacity = '0.8';
 
-                var single = idx < 0;
-                var queueRest;
-                if (single) {
+            var currentUrl = normaliseUrl(location.href);
+            var idx = (!single && allUrls && allUrls.length)
+                ? allUrls.indexOf(currentUrl) : -1;
+            log('Phase 2b begin: single=' + single + ' currentUrl=' + currentUrl +
+                ' idx=' + idx + ' total=' + (allUrls ? allUrls.length : 0));
+
+            var queueRest = [];
+            singleReason = null;
+            if (!single) {
+                if (idx < 0) {
                     singleReason = describeSingleReason(allUrls);
-                    showNote('Only this release will be processed because ' + singleReason + '.');
-                    queueRest = [];
+                    showNote('Only this release will be processed because ' +
+                             singleReason + '.');
                 } else {
                     queueRest = allUrls.slice(idx + 1);
                 }
-                var fromHereTotal = queueRest.length + 1;
+            }
+            var runTotal = queueRest.length + 1;
 
-                GM_setValue(QUEUE_KEY,   JSON.stringify(queueRest));
-                GM_setValue(ACTIVE_KEY,  '1');
-                GM_setValue(TOTAL_KEY,   fromHereTotal);
-                resetCartTracking();
-                resetStats();
+            GM_setValue(QUEUE_KEY,  JSON.stringify(queueRest));
+            GM_setValue(ACTIVE_KEY, '1');
+            GM_setValue(TOTAL_KEY,  runTotal);
+            resetCartTracking();
+            resetStats();
 
-                if (single) {
-                    log('Phase 2b: single-release mode (' + singleReason + ')');
-                    showBanner('▶ Processing this release only (' + singleReason + ')…', AMBER);
-                } else {
-                    log('Phase 2b: queued ' + queueRest.length + ' after current');
-                    showBanner('▶ Processing this release + ' +
-                               queueRest.length + ' following…');
-                }
-
-                showAbortButton();
-
-                function advanceFromHere() {
-                    if (aborted) { hideAbortButton(); return; }
-                    var q;
-                    try { q = JSON.parse(GM_getValue(QUEUE_KEY, '[]')); }
-                    catch (_) { q = []; }
-                    if (!q.length) {
-                        var summary = buildSummary();
-                        clearQueueState();
-                        hideAbortButton();
-                        if (singleReason) {
-                            showBanner('⚠️ Only this release was processed because ' +
-                                       singleReason + '. Result: ' + summary + '.', AMBER);
-                        } else {
-                            showBanner('✅ Done: ' + summary + '.', '#27ae60');
-                        }
-                        log('Queue complete. Summary: ' + summary);
-                        return;
-                    }
-                    showBanner('➡ Next release… (' + q.length + ' remaining)');
-                    GM_setValue(NEXT_KEY, q[0]);
-                    setTimeout(function () {
-                        if (aborted) { hideAbortButton(); return; }
-                        location.href = q[0];
-                    }, 500);
-                }
-
-                processPage(queueRest, advanceFromHere, { idx: 1, total: fromHereTotal });
+            if (queueRest.length === 0) {
+                log('Phase 2b: single-release run' +
+                    (singleReason ? ' (' + singleReason + ')' : ''));
+                showBanner('▶ Processing this release only' +
+                           (singleReason ? ' (' + singleReason + ')' : '') + '…',
+                           singleReason ? AMBER : '#1da0c3');
+            } else {
+                log('Phase 2b: queued ' + queueRest.length + ' after current');
+                showBanner('▶ Processing this release + ' +
+                           queueRest.length + ' following…');
             }
 
+            showAbortButton();
+
+            function advanceFromHere() {
+                if (aborted) { hideAbortButton(); return; }
+                var q;
+                try { q = JSON.parse(GM_getValue(QUEUE_KEY, '[]')); }
+                catch (_) { q = []; }
+                if (!q.length) {
+                    var summary = buildSummary();
+                    clearQueueState();
+                    hideAbortButton();
+                    if (singleReason) {
+                        showBanner('⚠️ Only this release was processed because ' +
+                                   singleReason + '. Result: ' + summary + '.', AMBER);
+                    } else {
+                        showBanner('✅ Done: ' + summary + '.', '#27ae60');
+                    }
+                    log('Queue complete. Summary: ' + summary);
+                    return;
+                }
+                showBanner('➡ Next release… (' + q.length + ' remaining)');
+                GM_setValue(NEXT_KEY, q[0]);
+                setTimeout(function () {
+                    if (aborted) { hideAbortButton(); return; }
+                    location.href = q[0];
+                }, 500);
+            }
+
+            processPage(queueRest, advanceFromHere, { idx: 1, total: runTotal });
+        }
+
+        function runOnlyThis() {
+            beginRun(null, true);
+        }
+
+        function runFollowing() {
+            if (started) return;
             if (cachedUrls !== null) {
-                startQueue(cachedUrls);
+                beginRun(cachedUrls, false);
             } else {
-                btn.textContent = '⏳ Fetching discography…';
+                row.textContent = '⏳ Fetching discography…';
                 loadGrid(musicUrl, normaliseUrl(location.href), function (allUrls) {
-                    startQueue(allUrls);
+                    beginRun(allUrls, false);
                 });
             }
+        }
+
+        linkOnly.addEventListener('click', function (e) {
+            e.preventDefault();
+            if (linkOnly.dataset.enabled !== '1') return;
+            runOnlyThis();
         });
+
+        linkFollow.addEventListener('click', function (e) {
+            e.preventDefault();
+            if (linkFollow.dataset.enabled !== '1') return;
+            runFollowing();
+        });
+
+        GM_registerMenuCommand('🛒 Add Only This Release to Cart', runOnlyThis);
+        GM_registerMenuCommand('🛒 Add This + All Following Releases to Cart', runFollowing);
     }).catch(function () {
         // No buyItem — not a purchasable page.
     });
