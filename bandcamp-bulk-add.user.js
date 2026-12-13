@@ -1,12 +1,15 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      7.44
+// @version      7.45
 // @description  Queues every digital release on a Bandcamp /music page and POSTs
 //               each directly to the Bandcamp cart API — no modal interaction
 //               except for NYP releases, where the modal is opened briefly to
 //               read absoluteMinCurrency from the Knockout viewmodel.
-//               NYP detection: freeDownloadPage != null in data-tralbum.
+//               NYP detection (any of):
+//                 - freeDownloadPage != null in data-tralbum
+//                 - minimum_price == 0 in data-tralbum
+//                 - "name your price" text in the digital item's .buyItemExtra
 //               Currency symbol resolution (in priority order):
 //                 1. DOM: bare ISO code in .buyItemExtra (e.g. "SEK")
 //                 2. DOM: leading symbol before first digit (e.g. "£9.99")
@@ -48,6 +51,12 @@
 //               and lightness, hue rotated from 96° to 0°) — to signal its
 //               destructive nature whilst remaining visually coherent.
 //               v7.44: corrected button label from "Empty Cart" to "Empty cart".
+//               v7.45: fixed NYP detection. Releases that are name-your-price
+//               with a zero floor but no free-download page (freeDownloadPage
+//               == null) were mistaken for fixed-price and filled in with
+//               minimum_price_nonzero (e.g. 5 instead of 0.50). NYP is now also
+//               detected via minimum_price == 0 and via "name your price" text
+//               in the digital item, so the modal's true minimum is used.
 // @author       You
 // @match        *://*.bandcamp.com/music
 // @match        *://*.bandcamp.com/album/*
@@ -92,7 +101,7 @@
 
     // ── Logging ──────────────────────────────────────────────────────────────────
 
-    function log(msg) { console.log('[BC-Cart v7.44] ' + msg); }
+    function log(msg) { console.log('[BC-Cart v7.45] ' + msg); }
     function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
 
     // ── Stat helpers ─────────────────────────────────────────────────────────────
@@ -414,8 +423,21 @@
     }
 
     // ── Tralbum data ─────────────────────────────────────────────────────────────
+    //
+    // NYP detection (any one is sufficient):
+    //   1. freeDownloadPage != null           — NYP with a free-download route
+    //   2. minimum_price == 0                 — NYP with a zero floor, which may
+    //                                           have no free-download page; the
+    //                                           true floor (e.g. £0.50) is only
+    //                                           available from the modal
+    //   3. "name your price" in .buyItemExtra — DOM confirmation, which also
+    //                                           covers NYP with a non-zero floor
+    //
+    // minimum_price_nonzero is NOT the true floor for NYP releases (it was 5 for
+    // a release whose real minimum was £0.50), so it is used only for fixed-price
+    // releases.
 
-    function getTralbumData() {
+    function getTralbumData(digitalItem) {
         try {
             var el = document.querySelector('script[data-tralbum]');
             if (!el) return null;
@@ -423,21 +445,28 @@
             if (!tb) return null;
             var current = tb.current || {};
 
-            var isNYP = tb.freeDownloadPage != null;
+            var mnz = parseFloat(current.minimum_price_nonzero);
+            var mn  = parseFloat(current.minimum_price);
+
+            var hasFreeDlPage = tb.freeDownloadPage != null;
+            var zeroMin       = !isNaN(mn) && mn === 0;
+            var extraEl       = digitalItem && digitalItem.querySelector('.buyItemExtra');
+            var nypText       = !!(extraEl && /name your price/i.test(extraEl.textContent));
+
+            var isNYP = hasFreeDlPage || zeroMin || nypText;
 
             var minPrice = 0;
             if (!isNYP) {
-                var mnz = parseFloat(current.minimum_price_nonzero);
-                var mn  = parseFloat(current.minimum_price);
                 if (!isNaN(mnz) && mnz > 0) minPrice = mnz;
                 else if (!isNaN(mn) && mn > 0) minPrice = mn;
             }
 
             var currency = tb.currency || current.price_currency || '';
 
-            log('getTralbumData: freeDownloadPage=' + (tb.freeDownloadPage ? 'SET' : 'null') +
+            log('getTralbumData: freeDownloadPage=' + (hasFreeDlPage ? 'SET' : 'null') +
                 ' minimum_price=' + current.minimum_price +
                 ' minimum_price_nonzero=' + current.minimum_price_nonzero +
+                ' nameYourPriceText=' + nypText +
                 ' currency=' + currency +
                 ' → isNYP=' + isNYP + ' minPrice=' + minPrice);
 
@@ -780,7 +809,7 @@
         var domSymbol = readDomPriceSymbol(digitalItem);
         log('Step 2c: DOM price symbol = "' + domSymbol + '"');
 
-        var tb = getTralbumData();
+        var tb = getTralbumData(digitalItem);
         if (!tb || !tb.itemId || !tb.itemType) {
             incStat(STAT_FAILED);
             log('Step 3: missing itemId or itemType');
