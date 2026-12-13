@@ -1,11 +1,10 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      7.7
+// @version      7.9
 // @description  Queues every digital release on a Bandcamp /music page and POSTs
-//               each directly to the Bandcamp cart API — no modal interaction.
-//               NYP releases: opens the modal briefly to read absoluteMinCurrency
-//               from the Knockout viewmodel, then closes and submits via the API.
+//               each directly to the Bandcamp cart API. Reads the per-release
+//               library minimum from absoluteMinCurrency in the Knockout viewmodel.
 // @author       You
 // @match        *://*.bandcamp.com/music
 // @match        *://*.bandcamp.com/album/*
@@ -28,7 +27,7 @@
 
     const path = location.pathname.replace(/\/$/, '');
 
-    function log(msg) { console.log('[BC-Cart v7.7] ' + msg); }
+    function log(msg) { console.log('[BC-Cart v7.9] ' + msg); }
     function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
 
     function waitForElement(selector, timeoutMs) {
@@ -84,25 +83,17 @@
             if (!el) return null;
             var tb = JSON.parse(el.getAttribute('data-tralbum'));
             if (!tb) return null;
-            var current  = tb.current || {};
-            var itemType = tb.item_type;
-            var itemId   = current.id;
-            var bandId   = tb.band_id || null;
-            var minPrice = 0;
+            var current = tb.current || {};
 
-            var mnz = parseFloat(current.minimum_price_nonzero);
-            var mn  = parseFloat(current.minimum_price);
-            if (!isNaN(mnz) && mnz > 0) minPrice = mnz;
-            else if (!isNaN(mn) && mn > 0) minPrice = mn;
-
-            log('getTralbumData: mnz=' + mnz + ' mn=' + mn + ' → minPrice=' + minPrice);
+            log('getTralbumData: is_set_price=' + current.is_set_price +
+                ' minimum_price_nonzero=' + current.minimum_price_nonzero +
+                ' minimum_price=' + current.minimum_price);
 
             return {
-                itemType: itemType,
-                itemId:   itemId,
-                bandId:   bandId,
-                minPrice: minPrice,
-                isNYP:    minPrice === 0,
+                itemType: tb.item_type,
+                itemId:   current.id,
+                bandId:   tb.band_id || null,
+                minPrice: 0,   // always resolved via modal
                 title:    current.title || '(unknown)'
             };
         } catch (e) {
@@ -111,8 +102,8 @@
         }
     }
 
-    // For NYP releases: open the buy modal, read absoluteMinCurrency from the
-    // Knockout viewmodel (the per-release library-addition minimum), then close.
+    // Open the buy modal, read absoluteMinCurrency from the Knockout viewmodel
+    // (the enforced per-release library-addition minimum), then close the modal.
     async function readModalMinPrice(digitalItem) {
         var buyBtn = digitalItem.querySelector('button');
         if (!buyBtn) { log('readModalMinPrice: no buy button'); return 0; }
@@ -120,6 +111,7 @@
         log('readModalMinPrice: clicking buy button…');
         buyBtn.click();
 
+        // Poll for #userPrice to appear
         var input = null;
         for (var i = 0; i < 40; i++) {
             await wait(100);
@@ -132,7 +124,6 @@
         var minPrice = 0;
         try {
             var vm = ko.dataFor(input);
-            // absoluteMinCurrency holds the library-addition minimum, e.g. "€0.50 EUR"
             var raw = ko.unwrap(vm.absoluteMinCurrency) || '';
             log('readModalMinPrice: absoluteMinCurrency = "' + raw + '"');
             var numeric = raw.replace(/[^\d.]/g, '');
@@ -142,16 +133,28 @@
             log('readModalMinPrice: ko.dataFor failed: ' + e);
         }
 
-        // Close via the modal's own close button — no synthetic key events
+        // Close the modal. Bandcamp renders a close link/button inside
+        // .lightbox-parent with data-bind containing "closeOverlay" or similar.
+        // Try several selectors in order of specificity.
         await wait(100);
-        var closer = document.querySelector(
-            '.lightbox-closer, .close-modal, .close-button, .overlay-closer, .modal-closer'
-        );
+        var closer =
+            document.querySelector('.lightbox-closer') ||
+            document.querySelector('[data-bind*="closeOverlay"]') ||
+            document.querySelector('.close-overlay') ||
+            document.querySelector('.lightbox-parent .close') ||
+            document.querySelector('.lightbox-content .close') ||
+            document.querySelector('a[href="#close"]') ||
+            document.querySelector('.overlay-closer');
+
         if (closer) {
+            log('readModalMinPrice: closing via "' + (closer.className || closer.tagName) + '"');
             closer.click();
-            log('readModalMinPrice: closed via ' + (closer.className || closer.tagName));
         } else {
-            log('readModalMinPrice: no close button found');
+            // Last resort: click outside the modal (the overlay backdrop)
+            log('readModalMinPrice: no close button found — clicking backdrop');
+            var backdrop = document.querySelector('.lightbox-parent') ||
+                           document.querySelector('.lightbox-bg');
+            if (backdrop) backdrop.click();
         }
         await wait(300);
 
@@ -212,9 +215,7 @@
             return { ok: false, parsed: addResult.parsed };
         }
 
-        var currency = '';
-        try { currency = addResult.parsed.cart_data.currency; } catch (_) {}
-
+        var currency = addResult.parsed.currency || '';
         return {
             ok:         true,
             parsed:     addResult.parsed,
@@ -301,17 +302,17 @@
             showBanner('⚠️ Could not read release data — skipping.', '#e67e22');
             advance(); return;
         }
-        log('Step 3: title="' + tb.title + '" type=' + tb.itemType +
-            ' id=' + tb.itemId + ' isNYP=' + tb.isNYP + ' minPrice=' + tb.minPrice);
+        log('Step 3: title="' + tb.title + '" type=' + tb.itemType + ' id=' + tb.itemId);
 
-        // Step 4: for NYP releases, open the modal briefly to read
-        // absoluteMinCurrency from the Knockout viewmodel, then close it.
-        if (tb.isNYP) {
-            log('Step 4: NYP release — reading library minimum from modal…');
-            var modalMin = await readModalMinPrice(digitalItem);
-            log('Step 4: modal minimum = ' + modalMin);
-            tb.minPrice = modalMin;
+        // Step 4: open the modal, read absoluteMinCurrency, close the modal.
+        log('Step 4: reading library minimum from modal…');
+        var modalMin = await readModalMinPrice(digitalItem);
+        log('Step 4: modal minimum = ' + modalMin);
+        if (modalMin === 0) {
+            showBanner('⚠️ Could not read price for "' + tb.title + '" — skipping.', '#e67e22');
+            advance(); return;
         }
+        tb.minPrice = modalMin;
 
         log('Step 5: submitting to cart at ' + tb.minPrice.toFixed(2) + '…');
         showBanner('🛒 Adding "' + tb.title + '" to cart…');
@@ -319,10 +320,8 @@
         var result = await addToCart(tb);
 
         if (result.ok) {
-            var displayPrice = result.libraryMin.toFixed(2);
-            var currency     = result.currency || '';
-            showBanner('✅ Added "' + tb.title + '" at ' + currency + ' ' + displayPrice +
-                       ' (' + queue.length + ' left)', '#27ae60');
+            showBanner('✅ Added "' + tb.title + '" at ' + result.currency + ' ' +
+                       result.libraryMin.toFixed(2) + ' (' + queue.length + ' left)', '#27ae60');
         } else {
             var errMsg = '';
             if (result.parsed && result.parsed.errors) {
