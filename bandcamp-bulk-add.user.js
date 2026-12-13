@@ -1,10 +1,9 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      5.8
+// @version      5.9
 // @description  Queues every digital release on a Bandcamp /music page and adds
 //               each to the cart at the correct minimum price.
-//               Requires AdGuard Popup Blocker to be disabled for bandcamp.com.
 // @author       You
 // @match        *://*.bandcamp.com/music
 // @match        *://*.bandcamp.com/album/*
@@ -25,7 +24,7 @@
 
     const path = location.pathname.replace(/\/$/, '');
 
-    function log(msg) { console.log('[BC-Cart v5.8] ' + msg); }
+    function log(msg) { console.log('[BC-Cart v5.9] ' + msg); }
     function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
 
     function waitForElement(selector, timeoutMs) {
@@ -49,7 +48,6 @@
             if (!c) { reject(new Error('No #downloadButtons_download')); return; }
             log('Step 8: container display="' + c.style.display + '"');
             if (c.style.display !== 'none') { log('Step 8: already visible.'); resolve(c); return; }
-            // Observe the container itself for style changes
             var obs = new MutationObserver(function () {
                 var c = document.querySelector('#downloadButtons_download');
                 if (!c) { obs.disconnect(); reject(new Error('Container left DOM')); return; }
@@ -93,15 +91,10 @@
         if (document.getElementById('bc-cart-helper')) return;
         var script = document.createElement('script');
         script.id = 'bc-cart-helper';
-        // KEY FIX v5.8:                                                          // ← FIX
-        // validate_display_price() validates but does NOT show the checkout       // ← FIX
-        // container. It is input.blur() that triggers Bandcamp to reveal          // ← FIX
-        // #downloadButtons_download. We previously called blur() from the         // ← FIX
-        // sandbox (where it closed the modal). Called from the PAGE context       // ← FIX
-        // after validate_display_price(), it only blurs the input field —         // ← FIX
-        // the modal overlay is a separate element and is unaffected.             // ← FIX
         script.textContent = [
             '(function() {',
+            '',
+            '  // Price-setting handler (same as v5.8)',
             '  window.addEventListener("bc-cart-set-price", function(e) {',
             '    var price = parseFloat(e.detail.price);',
             '    var result = { ok: false, method: "none", userPriceWritten: false, detail: "" };',
@@ -111,69 +104,79 @@
             '        window.dispatchEvent(new CustomEvent("bc-cart-price-result", { detail: { ok: false, error: "no #userPrice" } }));',
             '        return;',
             '      }',
-            '',
-            '      // Step A: set DOM value',
             '      input.value = price.toFixed(2);',
-            '      result.detail += "DOM=" + input.value + "; ";',
-            '',
-            '      // Step B: fire InputEvent so tko textInput binding parses DOM string',
-            '      input.dispatchEvent(new InputEvent("input", {',
-            '        bubbles: true, cancelable: true,',
-            '        inputType: "insertText", data: price.toFixed(2)',
-            '      }));',
-            '      result.detail += "InputEvent fired; ";',
-            '',
-            '      // Step C: write userPrice observable and call validate_display_price',
-            '      var validated = false;',
+            '      input.dispatchEvent(new InputEvent("input", { bubbles: true, cancelable: true, inputType: "insertText", data: price.toFixed(2) }));',
             '      if (window.ko) {',
             '        var node = input;',
+            '        var validated = false;',
             '        while (node && !validated) {',
             '          try {',
             '            var ctx = window.ko.contextFor(node);',
             '            if (ctx) {',
-            '              var targets = [',
-            '                { vm: ctx.$data,   label: "$data"   },',
-            '                { vm: ctx.$parent, label: "$parent" },',
-            '                { vm: ctx.$root,   label: "$root"   }',
-            '              ];',
+            '              var targets = [{ vm: ctx.$data, label: "$data" }, { vm: ctx.$parent, label: "$parent" }, { vm: ctx.$root, label: "$root" }];',
             '              for (var i = 0; i < targets.length; i++) {',
             '                var t = targets[i].vm;',
             '                if (!t) continue;',
-            '                if (typeof t.userPrice === "function") {',
-            '                  t.userPrice(price);',
-            '                  result.userPriceWritten = true;',
-            '                  result.detail += "userPrice(" + price + ") on " + targets[i].label + "; ";',
-            '                }',
-            '                if (typeof t.validate_display_price === "function") {',
-            '                  t.validate_display_price();',
-            '                  validated = true;',
-            '                  result.ok = true;',
-            '                  result.method = "contextFor depth=" + i;',
-            '                  result.detail += "validate_display_price() called; ";',
-            '                  break;',
-            '                }',
+            '                if (typeof t.userPrice === "function") { t.userPrice(price); result.userPriceWritten = true; result.detail += "userPrice(" + price + "); "; }',
+            '                if (typeof t.validate_display_price === "function") { t.validate_display_price(); validated = true; result.ok = true; result.method = "depth=" + i; result.detail += "validate(); "; break; }',
             '              }',
             '            }',
-            '          } catch(ex) { result.detail += "walk err: " + ex + "; "; }',
+            '          } catch(ex) {}',
             '          if (validated) break;',
             '          node = node.parentElement;',
             '        }',
             '      }',
-            '',
-            '      // Step D: blur the input — this is what reveals the checkout  ',
-            '      // container in Bandcamp\'s tko viewmodel. Not the same as      ',
-            '      // clicking outside the modal (which closes it).               ',
-            '      input.blur();',                                               // ← KEY FIX
-            '      result.detail += "input.blur() called; ";',
-            '',
-            '      // Step E: check container state after blur',
+            '      input.blur();',
             '      var c = document.querySelector("#downloadButtons_download");',
-            '      result.detail += "container=" + (c ? c.style.display : "GONE") + "; ";',
-            '',
+            '      result.detail += "container=" + (c ? c.style.display : "GONE") + ";";',
             '    } catch(err) { result.error = err.toString(); }',
             '    window.dispatchEvent(new CustomEvent("bc-cart-price-result", { detail: result }));',
             '  });',
-            '  console.log("[BC-Cart page-context v5.8] helper ready.");',
+            '',
+            '  // DIAGNOSTIC: dump the data-bind of #downloadButtons_download    // ← NEW',
+            '  // and ALL observable values on the viewmodel at that node.        // ← NEW',
+            '  // This reveals exactly what controls visibility of the container. // ← NEW',
+            '  window.addEventListener("bc-cart-dump-bindings", function() {',
+            '    var report = {};',
+            '    try {',
+            '      var c = document.querySelector("#downloadButtons_download");',
+            '      if (!c) { report.error = "container not in DOM"; window.dispatchEvent(new CustomEvent("bc-cart-bindings-result", { detail: report })); return; }',
+            '',
+            '      // Walk up and collect every data-bind attribute',
+            '      var bindings = [];',
+            '      var node = c;',
+            '      while (node && node !== document.body) {',
+            '        var b = node.getAttribute && node.getAttribute("data-bind");',
+            '        if (b) bindings.push({ tag: node.tagName + (node.id ? "#" + node.id : "") + (node.className ? "." + String(node.className).split(" ")[0] : ""), bind: b });',
+            '        node = node.parentElement;',
+            '      }',
+            '      report.bindings = bindings;',
+            '',
+            '      // Dump all observable values on the viewmodel at the container',
+            '      if (window.ko) {',
+            '        var ctx = window.ko.contextFor(c);',
+            '        if (ctx && ctx.$data) {',
+            '          var vm = ctx.$data;',
+            '          var vals = {};',
+            '          Object.keys(vm).forEach(function(k) {',
+            '            try {',
+            '              var v = vm[k];',
+            '              if (typeof v === "function") {',
+            '                // Try calling it as an observable (no args)',
+            '                try { vals[k] = v(); } catch(e) { vals[k] = "[fn]"; }',
+            '              } else {',
+            '                vals[k] = v;',
+            '              }',
+            '            } catch(e) { vals[k] = "[err]"; }',
+            '          });',
+            '          report.vmValues = vals;',
+            '        }',
+            '      }',
+            '    } catch(err) { report.error = err.toString(); }',
+            '    window.dispatchEvent(new CustomEvent("bc-cart-bindings-result", { detail: report }));',
+            '  });',
+            '',
+            '  console.log("[BC-Cart page-context v5.9] helper ready.");',
             '})();'
         ].join('\n');
         document.head.appendChild(script);
@@ -189,6 +192,30 @@
             }
             window.addEventListener('bc-cart-price-result', onResult);
             window.dispatchEvent(new CustomEvent('bc-cart-set-price', { detail: { price: price } }));
+        });
+    }
+
+    // Dump bindings from page context and log them
+    function dumpBindings() {
+        return new Promise(function (resolve) {
+            function onResult(e) {
+                window.removeEventListener('bc-cart-bindings-result', onResult);
+                var r = e.detail;
+                log('=== BINDING DUMP ===');
+                if (r.bindings) {
+                    r.bindings.forEach(function(b) {
+                        log('  BIND [' + b.tag + ']: ' + b.bind);
+                    });
+                }
+                if (r.vmValues) {
+                    log('  VM VALUES: ' + JSON.stringify(r.vmValues));
+                }
+                if (r.error) log('  ERROR: ' + r.error);
+                log('=== END DUMP ===');
+                resolve(r);
+            }
+            window.addEventListener('bc-cart-bindings-result', onResult);
+            window.dispatchEvent(new CustomEvent('bc-cart-dump-bindings'));
         });
     }
 
@@ -252,7 +279,6 @@
         log('Step 1: waiting for li.buyItem…');
         try { await waitForElement('li.buyItem'); }
         catch (_) { showBanner('⚠️ No buy items — skipping.', '#e67e22'); advance(); return; }
-        log('Step 1: found.');
 
         var digitalItem = Array.from(document.querySelectorAll('li.buyItem')).find(function (li) {
             var t = li.querySelector('.buyItemPackageTitle');
@@ -283,13 +309,11 @@
         var compoundH4 = digitalItem.querySelector('h4.compound-button, h4.ft.compound-button');
         var buyBtn     = compoundH4 ? compoundH4.querySelector('button') : null;
         if (!buyBtn) { showBanner('⚠️ Buy button not found — skipping.', '#e67e22'); advance(); return; }
-        log('Step 4: buy button = "' + buyBtn.textContent.trim() + '"');
 
         showBanner('🛒 Opening modal for "' + title + '"…');
         buyBtn.click();
         log('Step 5: clicked.');
 
-        log('Step 6: waiting for #userPrice…');
         try { await waitForElement('#userPrice'); }
         catch (_) { showBanner('⚠️ Price input did not appear — skipping.', '#e67e22'); advance(); return; }
         await wait(400);
@@ -297,20 +321,30 @@
         if (!priceInput) { showBanner('⚠️ #userPrice vanished — skipping.', '#e67e22'); advance(); return; }
         log('Step 6: found, value="' + priceInput.value + '"');
 
-        showBanner('💰 Entering ' + price + ' for "' + title + '" (' + queue.length + ' left after this)');
+        // ── DIAGNOSTIC: dump bindings BEFORE setting price ─────────────────  // ← NEW
+        log('--- PRE-PRICE BINDING DUMP ---');
+        await dumpBindings();
+        log('--- END PRE-PRICE BINDING DUMP ---');
+
+        showBanner('💰 Entering ' + price + ' for "' + title + '"…');
         var result = await setPriceViaPageContext(price);
         log('Step 7 complete: ' + JSON.stringify(result));
 
-        // Give tko time to re-render after blur
         await wait(600);
+
+        // ── DIAGNOSTIC: dump bindings AFTER setting price ──────────────────  // ← NEW
+        log('--- POST-PRICE BINDING DUMP ---');
+        await dumpBindings();
+        log('--- END POST-PRICE BINDING DUMP ---');
 
         log('Step 8: waiting for checkout container…');
         var container;
         try { container = await waitForCheckoutVisible(8000); }
         catch (e) {
             log('Step 8 failed: ' + e.message);
-            showBanner('⚠️ Checkout container never appeared — skipping.', '#e67e22');
-            advance(); return;
+            // Do NOT advance — leave the page open so you can inspect it
+            showBanner('⚠️ DIAGNOSTIC MODE: page left open. Check console for binding dump.', '#8e44ad');
+            return;  // ← does not advance, lets you read the full log
         }
 
         var checkoutBtn = container.querySelector('button.download-panel-checkout-button');
@@ -318,17 +352,10 @@
             log('Step 9: clicking "' + checkoutBtn.textContent.trim() + '"');
             showBanner('🛒 Adding to cart: "' + title + '"…');
             checkoutBtn.click();
-            log('Step 9: done.');
         } else {
             var freeLink = document.querySelector('a.download-panel-free-download-link');
-            if (freeLink) {
-                log('Step 9: free download link — clicking.');
-                showBanner('📥 Free download: "' + title + '"…');
-                freeLink.click();
-            } else {
-                log('Step 9 FAILED. innerHTML: ' + container.innerHTML);
-                showBanner('⚠️ No checkout button found — skipping.', '#e67e22');
-            }
+            if (freeLink) { freeLink.click(); }
+            else { log('Step 9 FAILED. innerHTML: ' + container.innerHTML); }
         }
 
         setTimeout(advance, ADVANCE_DELAY);
