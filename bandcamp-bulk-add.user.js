@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      7.27
+// @version      7.28
 // @description  Queues every digital release on a Bandcamp /music page and POSTs
 //               each directly to the Bandcamp cart API — no modal interaction
 //               except for NYP releases, where the modal is opened briefly to
@@ -15,9 +15,10 @@
 //                 4. cart_data.items[n].currency from the req=add response
 //                 5. ISO_SYMBOLS fallback map
 //               An Abort button is shown during queue processing.
-//               On individual album/track pages a button fetches the correct
-//               /music grid — using the label's Bandcamp host when a
-//               "More from <Label>" (.back-to-label-link) anchor is present,
+//               On individual album/track pages a button is injected directly
+//               below the "Buy Digital Album / Send as Gift" links. It fetches
+//               the correct /music grid — using the label's Bandcamp host when
+//               a "More from <Label>" (.back-to-label-link) anchor is present,
 //               otherwise the artist's own host — then queues the current
 //               release plus all following ones.
 //               Already-owned releases are detected and skipped.
@@ -47,7 +48,7 @@
 
     var aborted = false;
 
-    function log(msg) { console.log('[BC-Cart v7.27] ' + msg); }
+    function log(msg) { console.log('[BC-Cart v7.28] ' + msg); }
     function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
 
     function waitForElement(selector, timeoutMs) {
@@ -141,7 +142,6 @@
         btn.textContent = text;
         Object.assign(btn.style, {
             display:      'block',
-            margin:       '16px auto',
             padding:      '10px 22px',
             fontSize:     '14px',
             cursor:       'pointer',
@@ -178,13 +178,8 @@
 
     // ── Music-page URL resolver ──────────────────────────────────────────────────
     //
-    // On a label release, Bandcamp renders a "More from <Label>" link in the
-    // top-left of the album page with the class .back-to-label-link.
-    // Its href points to the label's Bandcamp root (e.g.
-    // "https://jawbreakerrecords.bandcamp.com/?from=btl").
-    // When this link is present we use its origin + "/music" as the grid URL,
-    // so the queue reflects the label's full catalogue rather than the artist's.
-    // If the link is absent we fall back to location.origin + "/music".
+    // Uses the label's Bandcamp host when a "More from <Label>" link
+    // (.back-to-label-link) is present; otherwise uses the artist's own host.
 
     function getMusicPageUrl() {
         var labelLink = document.querySelector('.back-to-label-link');
@@ -553,6 +548,7 @@
     if (path === '/music') {
         waitForElement('#music-grid').then(function (grid) {
             var btn = makeButton('🛒 Add All Digital Releases to Cart');
+            btn.style.margin = '16px auto';
             grid.parentNode.insertBefore(btn, grid);
             GM_registerMenuCommand('🛒 Add All Digital Releases to Cart',
                 function () { btn.click(); });
@@ -614,13 +610,28 @@
     // ── Phase 2b: from-here mode ─────────────────────────────────────────────────
 
     waitForElement('li.buyItem').then(function () {
-        var btn = makeButton('🛒 Add This + All Following Releases to Cart');
-        btn.style.margin = '12px 0';
+        // Locate the Digital buy item so we can anchor the button beneath its
+        // buy/gift links — matching the logical position on the page.
+        var digitalItem = Array.from(document.querySelectorAll('li.buyItem')).find(function (li) {
+            var t = li.querySelector('.buyItemPackageTitle');
+            return t && /digital/i.test(t.textContent);
+        });
+        if (!digitalItem) return;
 
-        var anchor = document.querySelector('.tralbumData') ||
-                     document.querySelector('#pgBd') ||
-                     document.body;
-        anchor.insertBefore(btn, anchor.firstChild);
+        var btn = makeButton('🛒 Add This + All Following Releases to Cart');
+
+        // Insert directly after the .buyItemLinks container (which holds the
+        // "Buy Digital Album" and "Send as Gift" anchors), so the button sits
+        // in the natural flow of the purchase panel.
+        // Fallback: append to the end of the digitalItem itself.
+        var linksEl = digitalItem.querySelector('.buyItemLinks');
+        if (linksEl) {
+            btn.style.margin = '10px 0 4px 0';
+            linksEl.insertAdjacentElement('afterend', btn);
+        } else {
+            btn.style.margin = '10px 0 4px 0';
+            digitalItem.appendChild(btn);
+        }
 
         GM_registerMenuCommand('🛒 Add This + All Following Releases to Cart',
             function () { btn.click(); });
@@ -630,8 +641,6 @@
             btn.style.opacity = '0.6';
             btn.textContent   = '⏳ Fetching discography…';
 
-            // Use the label's /music page if a "More from <Label>" link is
-            // present, otherwise use the artist's own /music page.
             var musicUrl = getMusicPageUrl();
             log('Phase 2b: fetching ' + musicUrl);
 
@@ -661,8 +670,6 @@
                         return;
                     }
 
-                    // Resolve all grid hrefs against the music page's origin
-                    // (which may differ from location.origin on label pages).
                     var gridOrigin = new URL(musicUrl).origin;
                     var seen = {}, allUrls = [];
                     anchors.forEach(function (a) {
