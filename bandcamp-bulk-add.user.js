@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      7.60
+// @version      7.61
 // @description  Queues every digital release on a Bandcamp /music page and POSTs
 //               each directly to the Bandcamp cart API — no modal interaction
 //               except for NYP releases, where the modal is opened briefly to
@@ -58,6 +58,10 @@
 //               A summary banner at the end shows counts of added, already
 //               owned, free e-mail downloads skipped, no digital option, and
 //               failed releases.
+//               When a run that added at least one release finishes normally,
+//               the page is reloaded once so that the side cart shows the
+//               current cart; the final banner and the status line are
+//               carried over to the reloaded page.
 //               An "Empty cart" <a> element with classes buttonLink notSkinnable
 //               is injected into #sidecartFooter above the checkout button.
 //               Using an <a> (same element type as #sidecartCheckout) ensures
@@ -119,6 +123,11 @@
 //               9 NOK instead of 90 NOK). Their minimum_price_nonzero is
 //               unreliable, so the price shown beside the buy button is now
 //               used first, then minimum_price, then minimum_price_nonzero.
+//               v7.61: the side cart did not show items added from the page
+//               that the run finished on. After a run that added at least one
+//               release, the page is now reloaded once; the final banner and
+//               the status line are saved before the reload and restored
+//               after it. No reload after Abort or a halt.
 // @author       You
 // @match        *://*.bandcamp.com/music
 // @match        *://*.bandcamp.com/album/*
@@ -146,6 +155,7 @@
     const SUBTOTAL_KEY  = 'bc_cart_subtotal';
     const DISCOG_KEY    = 'bc_cart_discog_paused';
     const GRID_KEY      = 'bc_cart_grid_cache';
+    const RELOAD_KEY    = 'bc_cart_after_reload';
     const DELAY_DEFAULT = 1500;
 
     const STAT_ADDED  = 'bc_stat_added';
@@ -166,6 +176,12 @@
     // How long a fetched /music grid is reused (see loadGrid).
     const GRID_TTL_MS = 10 * 60 * 1000;
 
+    // The reload that refreshes the side cart (see reloadToRefreshCart): the
+    // pause before it, and the longest time for which the saved banner and
+    // status line are still considered current afterwards.
+    const RELOAD_DELAY_MS   = 400;
+    const RELOAD_MAX_AGE_MS = 30000;
+
     const path = location.pathname.replace(/\/$/, '');
     const isAlbumOrTrack = /^\/(album|track)\//.test(path);
 
@@ -180,7 +196,7 @@
 
     // ── Logging ──────────────────────────────────────────────────────────────────
 
-    function log(msg) { console.log('[BC-Cart v7.60] ' + msg); }
+    function log(msg) { console.log('[BC-Cart v7.61] ' + msg); }
     function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
 
     // ── Stat helpers ─────────────────────────────────────────────────────────────
@@ -293,6 +309,55 @@
         el.style.background = colour;
         el.textContent = msg;
         log(msg);
+    }
+
+    // ── Refreshing the side cart ─────────────────────────────────────────────────
+    //
+    // Items added by this script do not appear in Bandcamp's side cart until
+    // the page is loaded again (the page's own script is not told about
+    // them). When a run that added something finishes on this page, the page
+    // is therefore reloaded once. A reload discards everything on screen, so
+    // the banner (text and colour) and the status line under the buy links are
+    // saved first and put back by takeReloadRestore() on the reloaded page.
+    // The saved copy is used only for the same URL, within RELOAD_MAX_AGE_MS,
+    // and is deleted as soon as it is read.
+
+    function reloadToRefreshCart(rowText) {
+        var banner = document.getElementById('bc-bulk-banner');
+        try {
+            GM_setValue(RELOAD_KEY, JSON.stringify({
+                url:    normaliseUrl(location.href),
+                time:   Date.now(),
+                msg:    banner ? banner.textContent : '',
+                colour: banner ? banner.style.background : '',
+                row:    rowText || '',
+            }));
+        } catch (e) {
+            log('reloadToRefreshCart: could not save the banner: ' + e);
+        }
+        log('Reloading the page so that the side cart shows the current cart.');
+        setTimeout(function () { location.reload(); }, RELOAD_DELAY_MS);
+    }
+
+    // Called once on every album/track page load. Puts the banner back and
+    // returns the saved state (so that the status line can be restored too),
+    // or null when there is nothing current to restore.
+    function takeReloadRestore() {
+        var raw = GM_getValue(RELOAD_KEY, '');
+        if (!raw) return null;
+        GM_deleteValue(RELOAD_KEY);
+
+        var saved = null;
+        try { saved = JSON.parse(raw); } catch (_) {}
+        if (!saved || saved.url !== normaliseUrl(location.href) ||
+            Date.now() - saved.time > RELOAD_MAX_AGE_MS) {
+            log('takeReloadRestore: saved state discarded (other page or too old)');
+            return null;
+        }
+
+        log('takeReloadRestore: restoring the banner and status line after the reload');
+        if (saved.msg) showBanner(saved.msg, saved.colour);
+        return saved;
     }
 
     // ── Abort button ─────────────────────────────────────────────────────────────
@@ -1763,6 +1828,11 @@
 
     if (!isAlbumOrTrack) return;
 
+    // If this page load follows the reload that refreshes the side cart, the
+    // earlier banner is put back now, and the status line is put back in
+    // Phase 2b (reloadRestore.row).
+    var reloadRestore = takeReloadRestore();
+
     // ── Phase 2a: queue mode ─────────────────────────────────────────────────────
 
     if (GM_getValue(ACTIVE_KEY, '') === '1') {
@@ -1821,11 +1891,14 @@
         function advanceQueue() {
             if (aborted) { hideAbortButton(); return; }
             if (!queue.length) {
+                var added   = getStat(STAT_ADDED);
                 var summary = buildSummary();
                 clearQueueState();
                 hideAbortButton();
                 showBanner('✅ Done: ' + summary + '.', '#27ae60');
                 log('Queue complete. Summary: ' + summary);
+                // Make the side cart show what the whole run added.
+                if (added > 0) reloadToRefreshCart('');
                 return;
             }
             showBanner('➡ Next release… (' + queue.length + ' remaining)');
@@ -1860,6 +1933,10 @@
     //     cannot be read, an amber note says so.
     //   - Once a link is clicked, the sentence is replaced by a status line,
     //     which is updated with the outcome when this page's work is finished.
+    //   - When a run that added something finishes on this page, the page is
+    //     reloaded once (see reloadToRefreshCart); the status line is saved
+    //     and put back, so the links do not reappear and the same release
+    //     cannot be added twice by accident.
     //   - The wording is deliberately short ("items", not "releases") so that
     //     the sentence stays on one line even when N has three or more digits.
     //     Tooltips, menu commands and banners still say "release(s)".
@@ -1923,6 +2000,14 @@
             linksEl.insertAdjacentElement('afterend', row);
         } else {
             digitalItem.appendChild(row);
+        }
+
+        // This page load follows the reload that refreshes the side cart:
+        // show the earlier outcome instead of the links. Setting "started"
+        // also stops the grid prefetch below from changing the line.
+        if (reloadRestore && reloadRestore.row) {
+            started = true;
+            row.textContent = reloadRestore.row;
         }
 
         // Nothing follows this release (or the grid is unusable): show a
@@ -2110,6 +2195,7 @@
                 try { q = JSON.parse(GM_getValue(QUEUE_KEY, '[]')); }
                 catch (_) { q = []; }
                 if (!q.length) {
+                    var added   = getStat(STAT_ADDED);
                     var summary = buildSummary();
                     clearQueueState();
                     hideAbortButton();
@@ -2120,6 +2206,9 @@
                         showBanner('✅ Done: ' + summary + '.', '#27ae60');
                     }
                     log('Queue complete. Summary: ' + summary);
+                    // Make the side cart show what was added. The banner and
+                    // the status line are carried over the reload.
+                    if (added > 0) reloadToRefreshCart(row.textContent);
                     return;
                 }
                 showBanner('➡ Next release… (' + q.length + ' remaining)');
