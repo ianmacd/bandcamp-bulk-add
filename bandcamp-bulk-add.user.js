@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      3.0
+// @version      3.1
 // @description  On a Bandcamp artist /music page, queues every digital release
 //               and opens the native "Buy Now" modal for each one in sequence,
 //               automatically entering the correct minimum purchase price in all
@@ -28,7 +28,7 @@
                                 // Increase if you want more time to review the modal.
     // ─────────────────────────────────────────────────────────────────────────────
 
-    const path = location.pathname.replace(/\/$/, ''); // strip trailing slash
+    const path = location.pathname.replace(/\/$/, '');
 
     // ── Wait for a CSS selector to appear in the DOM ─────────────────────────────
     function waitForElement(selector, timeoutMs = 12000) {
@@ -96,7 +96,6 @@
 
         waitForElement('#music-grid').then(grid => {
 
-            // Inject a button above the release grid — nothing runs until clicked
             const btn = document.createElement('button');
             btn.textContent = '🛒 Add All Digital Releases to Cart';
             Object.assign(btn.style, {
@@ -112,14 +111,9 @@
             });
             grid.parentNode.insertBefore(btn, grid);
 
-            // Also expose as a Tampermonkey menu command (toolbar popup)
             GM_registerMenuCommand('🛒 Add All Digital Releases to Cart', () => btn.click());
 
             btn.addEventListener('click', () => {
-                // Collect all release card hrefs from #music-grid.
-                // Each card is <li data-item-id="album-NNN"> or "track-NNN".
-                // Physical merch lives on separate /merch pages and is never
-                // present in #music-grid, so every card here is a digital release.
                 const cards = Array.from(
                     document.querySelectorAll('#music-grid li[data-item-id] a[href]')
                 );
@@ -151,25 +145,22 @@
             console.warn('[BC Cart] #music-grid not found on /music page.');
         });
 
-        return; // nothing else to do on the /music page
+        return;
     }
 
     // ════════════════════════════════════════════════════════════════════════════
     // PHASE 2 — Individual release page: click buy, detect minimum, fill price
     // ════════════════════════════════════════════════════════════════════════════
 
-    // Only proceed if we are mid-run
     if (GM_getValue(ACTIVE_KEY, '') !== '1') return;
 
     let queue;
     try { queue = JSON.parse(GM_getValue(QUEUE_KEY, '[]')); }
     catch { queue = []; }
 
-    // Remove the current page's URL from the front of the queue
     if (queue.length && queue[0] === location.href) queue.shift();
     GM_setValue(QUEUE_KEY, JSON.stringify(queue));
 
-    // ── Advance to the next release, or finish ────────────────────────────────
     function advance() {
         if (queue.length === 0) {
             GM_deleteValue(QUEUE_KEY);
@@ -181,7 +172,6 @@
         setTimeout(() => { location.href = queue[0]; }, 600);
     }
 
-    // ── Main release-page logic ───────────────────────────────────────────────
     async function triggerDigitalBuy() {
 
         // 1. Wait for buy items to be rendered by React
@@ -191,9 +181,7 @@
             advance(); return;
         }
 
-        // 2. Find the digital buyItem.
-        //    Each li.buyItem has a span.buyItemPackageTitle naming the format,
-        //    e.g. "Digital Album", "Compact Disc (CD)", "Vinyl LP".
+        // 2. Find the digital buyItem
         const buyItems    = Array.from(document.querySelectorAll('li.buyItem'));
         const digitalItem = buyItems.find(li => {
             const t = li.querySelector('.buyItemPackageTitle');
@@ -205,13 +193,7 @@
             advance(); return;
         }
 
-        // 3. Click the Buy Now button to open the price modal.
-        //    Selector priority:
-        //      a) button.download-link.buy-link  — current React-rendered button
-        //      b) button.buy-now-button          — alternate React variant
-        //      c) button[class*="buy"]           — generic React fallback
-        //      d) .ft.compound-button a          — legacy no-JS anchor
-        //      e) h4.ft a                        — oldest fallback
+        // 3. Click the Buy Now button to open the price modal
         const buyBtn =
             digitalItem.querySelector('button.download-link.buy-link') ||
             digitalItem.querySelector('button.buy-now-button')          ||
@@ -239,34 +221,24 @@
 
         // 5. Determine the minimum price to add the release to the library.
         //
-        //    Bandcamp embeds a TralbumData object in every page containing:
+        //    Bandcamp embeds pricing data in a <script data-tralbum="..."> tag.
+        //    (The old window.TralbumData global no longer exists.)
         //
-        //      minimum_price         — the artist's explicit floor.
-        //                              0.0 means NYP with no artist-set minimum.
-        //
-        //      minimum_price_nonzero — the effective "add to collection" minimum.
-        //                              Per-release and artist-set; can be as low
-        //                              as $0.25 or £0.25. NOT a platform-wide $1
-        //                              floor. null/0 only for genuine free releases.
-        //
-        //    Priority order:
-        //      a) minimum_price_nonzero > 0  → authoritative; use it.
-        //                                      Covers NYP-with-floor (any amount),
-        //                                      fixed price, and any artist-set value.
-        //      b) minimum_price > 0          → belt-and-braces for fixed-price items
-        //                                      where minimum_price_nonzero is null.
-        //      c) input placeholder > 0      → Bandcamp pre-populates the modal
-        //                                      input placeholder with the effective
-        //                                      minimum as a DOM-level fallback.
-        //      d) input current value > 0    → sometimes pre-filled rather than
-        //                                      placeholdered.
-        //      e) "0"                        → genuine NYP-no-minimum. Bandcamp
-        //                                      accepts $0 and still adds to library.
+        //    current.minimum_price_nonzero — per-release "add to collection" minimum.
+        //      Can be as low as $0.25 / £0.25, or any other artist-set value.
+        //      null/0 only for genuine NYP-no-minimum releases.
+        //    current.minimum_price         — explicit artist floor; fallback for
+        //      fixed-price items where minimum_price_nonzero may be null.
+        //    Input placeholder / value     — DOM-level fallback.
+        //    "0"                           — genuine NYP-no-minimum; accepted by
+        //      Bandcamp and still adds the release to your library.
 
-        let minPrice = '0'; // final fallback: genuine NYP-no-minimum
+        let minPrice = '0';
 
         try {
-            const current = window.TralbumData?.current;
+            const scriptEl = document.querySelector('script[data-tralbum]');
+            const tralbum  = JSON.parse(scriptEl.getAttribute('data-tralbum'));
+            const current  = tralbum?.current;
 
             if (current) {
                 const nonzero = parseFloat(current.minimum_price_nonzero);
@@ -274,16 +246,16 @@
 
                 if (!isNaN(nonzero) && nonzero > 0) {
                     // Primary: per-release "add to collection" minimum.
-                    // Can be $0.25, £0.25, $1, or any artist-set value.
+                    // Correct for NYP-with-floor (any amount) and fixed price.
                     minPrice = nonzero.toFixed(2);
                 } else if (!isNaN(minimum) && minimum > 0) {
                     // Secondary: explicit artist floor.
                     minPrice = minimum.toFixed(2);
                 } else {
-                    // Both are 0 or null — check the DOM input as a last resort
-                    // before accepting this is a genuine NYP-no-minimum release.
-                    const placeholder    = priceInput.getAttribute('placeholder');
-                    const currentVal     = priceInput.value;
+                    // Both 0 or null — check the DOM input before accepting
+                    // that this is a genuine NYP-no-minimum release.
+                    const placeholder     = priceInput.getAttribute('placeholder');
+                    const currentVal      = priceInput.value;
                     const fromPlaceholder = parseFloat(placeholder);
                     const fromValue       = parseFloat(currentVal);
 
@@ -292,12 +264,11 @@
                     } else if (!isNaN(fromValue) && fromValue > 0) {
                         minPrice = fromValue.toFixed(2);
                     }
-                    // else: leave as "0" — genuine NYP-no-minimum
+                    // else: genuine NYP-no-minimum — leave as "0"
                 }
             }
         } catch (e) {
-            console.warn('[BC Cart] Could not read TralbumData:', e);
-            // Leave as "0" — no safe assumption about any platform-wide floor
+            console.warn('[BC Cart] Could not read data-tralbum:', e);
         }
 
         // 6. Set the price value in a way React will accept
@@ -305,9 +276,7 @@
         priceInput.focus();
         setNativeInputValue(priceInput, minPrice);
 
-        // 7. Advance to the next release after the configured delay.
-        //    The buy modal stays open — you can complete checkout manually
-        //    before the script moves on.
+        // 7. Advance to the next release after the configured delay
         setTimeout(advance, ADVANCE_DELAY);
     }
 
