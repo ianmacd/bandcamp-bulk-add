@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      4.1
+// @version      4.2
 // @description  Queues every digital release on a Bandcamp /music page and, for
 //               each one, enters the correct minimum price and clicks checkout.
 // @author       You
@@ -61,7 +61,31 @@
         console.log('[BC-Cart]', msg);
     }
 
-    // ── Phase 1: /music page ──────────────────────────────────────────────────
+    // ── The correct way to set a React-controlled input ──────────────────────────
+    //
+    // React intercepts the native HTMLInputElement value setter and replaces it
+    // with its own. A plain `el.value = x` assignment calls React's setter, which
+    // records the change BUT React then immediately resets the displayed value from
+    // its own internal state on the next render — so the field appears filled but
+    // React's state has not actually updated, and the checkout button stays inert.
+    //
+    // The fix: call the ORIGINAL native prototype setter directly (bypassing
+    // React's override), then dispatch a native 'input' event. React's synthetic
+    // event system listens for native 'input' events and uses them to update its
+    // internal state. After that, 'change' is fired for good measure.
+    //
+    // This is exactly what React's own test utilities do internally, and it is the
+    // only reliable way to programmatically set a React controlled input's value.
+    function setReactInputValue(el, value) {                                     // ← KEY FIX
+        var nativeSetter = Object.getOwnPropertyDescriptor(                      // ← KEY FIX
+            window.HTMLInputElement.prototype, 'value'                           // ← KEY FIX
+        ).set;                                                                   // ← KEY FIX
+        nativeSetter.call(el, value);                                            // ← KEY FIX
+        el.dispatchEvent(new Event('input',  { bubbles: true }));                // ← KEY FIX
+        el.dispatchEvent(new Event('change', { bubbles: true }));                // ← KEY FIX
+    }                                                                            // ← KEY FIX
+
+    // ── Phase 1: /music page ──────────────────────────────────────────────────────
 
     if (path === '/music') {
         waitForElement('#music-grid').then(function (grid) {
@@ -77,10 +101,7 @@
 
             btn.addEventListener('click', function () {
                 var anchors = Array.from(document.querySelectorAll('#music-grid li[data-item-id] a[href]'));
-                if (!anchors.length) {
-                    showBanner('⚠️ No releases found.', '#c0392b');
-                    return;
-                }
+                if (!anchors.length) { showBanner('⚠️ No releases found.', '#c0392b'); return; }
                 var seen = {}, urls = [];
                 anchors.forEach(function (a) {
                     try {
@@ -97,7 +118,7 @@
         return;
     }
 
-    // ── Phase 2: individual release page ─────────────────────────────────────
+    // ── Phase 2: individual release page ─────────────────────────────────────────
 
     if (GM_getValue(ACTIVE_KEY, '') !== '1') return;
 
@@ -117,27 +138,9 @@
         setTimeout(function () { location.href = queue[0]; }, 700);
     }
 
-    // Read the data-tralbum JSON from the page
-    function readTralbumCurrent() {
-        try {
-            var s = document.querySelector('script[data-tralbum]');
-            if (!s) return null;
-            var t = JSON.parse(s.getAttribute('data-tralbum'));
-            return (t && t.current) ? t.current : null;
-        } catch (_) { return null; }
-    }
-
-    // Set #userPrice value and fire the change event Bandcamp listens for
-    function setPriceInput(value) {
-        var el = document.querySelector('#userPrice');
-        if (!el) { console.warn('[BC-Cart] #userPrice not found'); return; }
-        el.value = value;
-        el.dispatchEvent(new UIEvent('change', { view: window, bubbles: true, cancelable: true }));
-    }
-
     async function processPage() {
 
-        // 1. Wait for buyItems
+        // 1. Wait for buyItems to render
         try { await waitForElement('li.buyItem'); }
         catch (_) { showBanner('⚠️ No buy items loaded — skipping.', '#e67e22'); advance(); return; }
 
@@ -146,59 +149,51 @@
             var t = li.querySelector('.buyItemPackageTitle');
             return t && /digital/i.test(t.textContent);
         });
-
-        if (!digitalItem) {
-            showBanner('ℹ️ No Digital option — skipping.', '#8e44ad');
-            advance(); return;
-        }
+        if (!digitalItem) { showBanner('ℹ️ No Digital option — skipping.', '#8e44ad'); advance(); return; }
 
         var titleEl = digitalItem.querySelector('.buyItemPackageTitle');
         var title   = titleEl ? titleEl.textContent.trim() : '(unknown)';
 
-        // 3. Detect NYP via span.buyItemNyp.
+        // 3. Read the minimum price from data-tralbum.
         //
-        //    Confirmed from diagnostic output: this span is present ONLY in NYP
-        //    items [file 2, line 194]. It is absent from fixed-price items
-        //    [file 1 — not present in any buyItem innerHTML]. Reliable signal.
+        //    Both "fixed price" and "name your price" items use minimum_price_nonzero
+        //    as the correct floor — confirmed from diagnostic output:
         //
-        //    Note: is_set_price is null for BOTH item types and cannot be used.
-        var isNYP = !!digitalItem.querySelector('span.buyItemNyp');
+        //      File 1 (fixed, per user): minimum_price=0, minimum_price_nonzero=7
+        //      File 2 (NYP, per user):   minimum_price=7, minimum_price_nonzero=7
+        //
+        //    minimum_price_nonzero is the definitive floor for both types.        // ← KEY FIX
+        //    minimum_price is 0 for some items even when a floor exists.          // ← KEY FIX
+        //    We do NOT distinguish NYP vs fixed — it makes no difference here.   // ← KEY FIX
+        //    span.buyItemNyp is NOT used — it proved unreliable as a signal.     // ← KEY FIX
+        var price = '0';
+        var isFreeRelease = false;
 
-        // 4. Read price data from data-tralbum BEFORE opening the modal.
-        //
-        //    For fixed-price: minimum_price is the correct floor.
-        //      Fixed page: minimum_price = 7, minimum_price_nonzero = 7 [file 1]
-        //
-        //    For NYP: minimum_price is always 0 (useless).
-        //      minimum_price_nonzero is the artist-set floor, or null if free.
-        //      NYP page: minimum_price = 0, minimum_price_nonzero = 7 [file 2]
-        //
-        //    No two-pass or validation-text parsing is needed.
-        var current = readTralbumCurrent();
-        var price   = '0';
+        try {
+            var scriptEl = document.querySelector('script[data-tralbum]');
+            if (scriptEl) {
+                var tralbum = JSON.parse(scriptEl.getAttribute('data-tralbum'));
+                var current = tralbum && tralbum.current;
+                if (current) {
+                    var nonzero = parseFloat(current.minimum_price_nonzero);
+                    var minprice = parseFloat(current.minimum_price);
 
-        if (current) {
-            if (!isNYP) {
-                // Fixed price: use minimum_price
-                var fp = parseFloat(current.minimum_price);
-                if (!isNaN(fp) && fp > 0) price = fp.toFixed(2);
-            } else {
-                // NYP: use minimum_price_nonzero (null = genuinely free)
-                var nyp = parseFloat(current.minimum_price_nonzero);
-                if (!isNaN(nyp) && nyp > 0) price = nyp.toFixed(2);
-                // else price stays '0' — genuine NYP-no-minimum
+                    if (!isNaN(nonzero) && nonzero > 0) {
+                        price = nonzero.toFixed(2);          // most reliable field
+                    } else if (!isNaN(minprice) && minprice > 0) {
+                        price = minprice.toFixed(2);         // fallback
+                    } else {
+                        isFreeRelease = true;                // genuinely free / true NYP-no-minimum
+                    }
+                }
             }
+        } catch (e) {
+            console.warn('[BC-Cart] data-tralbum parse error:', e);
         }
 
-        // 5. Find the buy button.
-        //
-        //    Every buyItem has three buttons with identical classes [files 1 & 2]:
-        //      button #0  "Digital Album"      — inside h3.hd (title, opens modal but wrong)
-        //      button #1  "Buy Digital Album"  — inside h4.compound-button ← correct
-        //      button #2  "Send as Gift"        — must not click
-        //
-        //    Selecting from inside h4.compound-button gives us button #1 directly
-        //    and naturally excludes both the h3 title button and the gift button.
+        // 4. Find and click the compound buy button scoped to h4.compound-button
+        //    inside digitalItem — this is button #1 ("Buy Digital Album") and
+        //    naturally excludes the h3 title button (#0) and gift button (#2).
         var compoundH4 = digitalItem.querySelector('h4.compound-button, h4.ft.compound-button');
         var buyBtn     = compoundH4 ? compoundH4.querySelector('button') : null;
 
@@ -207,46 +202,54 @@
             advance(); return;
         }
 
-        // 6. Click the buy button to open the price modal
+        // 5. Handle genuinely free releases — the modal shows a direct download
+        //    link instead of a price input; no price entry needed.
+        if (isFreeRelease) {
+            showBanner('📥 Free release: "' + title + '"');
+            buyBtn.click();
+            // Wait for the free download link and click it
+            try {
+                await waitForElement('a.download-panel-free-download-link', 8000);
+                var freeLink = document.querySelector('a.download-panel-free-download-link');
+                if (freeLink) freeLink.click();
+            } catch (_) {}
+            setTimeout(advance, ADVANCE_DELAY);
+            return;
+        }
+
+        // 6. Open the price modal
         showBanner('🛒 Opening modal for "' + title + '"…');
         buyBtn.click();
 
-        // 7. Wait for #userPrice to appear
-        try { await waitForElement('#userPrice'); }
-        catch (_) {
-            showBanner('⚠️ Price input did not appear — skipping.', '#e67e22');
-            advance(); return;
+        // 7. Wait for the price input
+        var priceInput;
+        try { priceInput = await waitForElement('#userPrice'); }
+        catch (_) { showBanner('⚠️ Price input did not appear — skipping.', '#e67e22'); advance(); return; }
+
+        // Short settle pause
+        await wait(300);
+
+        // 8. Set the price using the React-compatible native prototype setter.   // ← KEY FIX
+        //    This is the ONLY approach that updates React's internal state,       // ← KEY FIX
+        //    which is required for the checkout button to become active.          // ← KEY FIX
+        showBanner('💰 Entering ' + price + ' for "' + title + '" (' + queue.length + ' left after this)');
+        setReactInputValue(priceInput, price);
+
+        // Wait for React to re-render and enable the checkout button
+        await wait(700);
+
+        // 9. Click the checkout button
+        var checkoutBtn = document.querySelector('#downloadButtons_download button.download-panel-checkout-button');
+        if (!checkoutBtn) {
+            // Fallback without the parent ID constraint
+            checkoutBtn = document.querySelector('button.download-panel-checkout-button');
         }
 
-        // Short settle pause before touching the input
-        await wait(400);
-
-        // 8. Enter the price
-        showBanner('💰 Entering ' + price + ' for "' + title + '" (' + queue.length + ' left after this)');
-        setPriceInput(price);
-
-        // Wait for Bandcamp to validate the input and enable the checkout button
-        await wait(800);
-
-        // 9. Click the checkout button.
-        //
-        //    The checkout button is button.download-panel-checkout-button inside
-        //    #downloadButtons_download. If price is 0 (free NYP), Bandcamp shows
-        //    a.download-panel-free-download-link instead.
-        //
-        //    We query both and click whichever is present. Both are queried fresh
-        //    here (after the modal has rendered) rather than being stored earlier.
-        var freeLink    = document.querySelector('a.download-panel-free-download-link');
-        var checkoutBtn = document.querySelector('#downloadButtons_download button.download-panel-checkout-button');
-
-        if (price === '0' && freeLink) {
-            showBanner('📥 Clicking free download for "' + title + '"…');
-            freeLink.click();
-        } else if (checkoutBtn) {
+        if (checkoutBtn) {
             showBanner('🛒 Clicking Add to Cart for "' + title + '"…');
             checkoutBtn.click();
         } else {
-            showBanner('⚠️ Neither checkout button nor free link found — skipping.', '#e67e22');
+            showBanner('⚠️ Checkout button not found — skipping.', '#e67e22');
         }
 
         setTimeout(advance, ADVANCE_DELAY);
