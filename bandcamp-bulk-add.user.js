@@ -1,12 +1,15 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      7.10
+// @version      7.12
 // @description  Queues every digital release on a Bandcamp /music page and POSTs
 //               each directly to the Bandcamp cart API — no modal interaction
 //               except for NYP releases, where the modal is opened briefly to
 //               read absoluteMinCurrency from the Knockout viewmodel.
 //               NYP detection: freeDownloadPage != null in data-tralbum.
+//               Currency is read from data-tralbum, not from the cart API
+//               response (which always returns the session currency, not the
+//               item currency).
 // @author       You
 // @match        *://*.bandcamp.com/music
 // @match        *://*.bandcamp.com/album/*
@@ -29,7 +32,7 @@
 
     const path = location.pathname.replace(/\/$/, '');
 
-    function log(msg) { console.log('[BC-Cart v7.10] ' + msg); }
+    function log(msg) { console.log('[BC-Cart v7.12] ' + msg); }
     function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
 
     function waitForElement(selector, timeoutMs) {
@@ -79,6 +82,16 @@
         return 'a';
     }
 
+    // Map ISO 4217 codes to display symbols for the success banner.
+    var ISO_SYMBOLS = {
+        USD: '$', EUR: '€', GBP: '£', CAD: 'CA$', AUD: 'A$',
+        JPY: '¥', CHF: 'CHF ', SEK: 'kr ', NOK: 'kr ', DKK: 'kr '
+    };
+
+    function currencyDisplay(isoCode) {
+        return ISO_SYMBOLS[isoCode] || (isoCode ? isoCode + ' ' : '');
+    }
+
     function getTralbumData() {
         try {
             var el = document.querySelector('script[data-tralbum]');
@@ -88,7 +101,7 @@
             var current = tb.current || {};
 
             // freeDownloadPage is non-null when the release is free/NYP —
-            // i.e. it can be downloaded for free and only requires the platform
+            // it can be downloaded for free and only requires the platform
             // minimum to be added to the library.
             // When null, the release is a paid purchase and minimum_price is
             // the enforced floor.
@@ -102,9 +115,14 @@
                 else if (!isNaN(mn) && mn > 0) minPrice = mn;
             }
 
+            // Read the item's own currency from data-tralbum. The cart API
+            // always returns the session currency (USD), not the item currency.
+            var currency = tb.currency || current.price_currency || '';
+
             log('getTralbumData: freeDownloadPage=' + (tb.freeDownloadPage ? 'SET' : 'null') +
                 ' minimum_price=' + current.minimum_price +
                 ' minimum_price_nonzero=' + current.minimum_price_nonzero +
+                ' currency=' + currency +
                 ' → isNYP=' + isNYP + ' minPrice=' + minPrice);
 
             return {
@@ -113,6 +131,7 @@
                 bandId:     tb.band_id || null,
                 minPrice:   minPrice,
                 needsModal: isNYP,
+                currency:   currency,
                 title:      current.title || '(unknown)'
             };
         } catch (e) {
@@ -123,9 +142,10 @@
 
     // For NYP releases: open the buy modal, wait for Knockout to bind, read
     // absoluteMinCurrency (the per-release library-addition minimum), then close.
+    // Returns { minPrice, displayCurrency } or null on failure.
     async function readModalMinPrice(digitalItem) {
         var buyBtn = digitalItem.querySelector('button');
-        if (!buyBtn) { log('readModalMinPrice: no buy button'); return 0; }
+        if (!buyBtn) { log('readModalMinPrice: no buy button'); return null; }
 
         log('readModalMinPrice: clicking buy button…');
         buyBtn.click();
@@ -137,17 +157,22 @@
             input = document.querySelector('#userPrice');
             if (input) break;
         }
-        if (!input) { log('readModalMinPrice: #userPrice never appeared'); return 0; }
+        if (!input) { log('readModalMinPrice: #userPrice never appeared'); return null; }
         await wait(400); // allow Knockout to finish binding
 
         var minPrice = 0;
+        var displayCurrency = '';
         try {
             var vm = ko.dataFor(input);
             var raw = ko.unwrap(vm.absoluteMinCurrency) || '';
             log('readModalMinPrice: absoluteMinCurrency = "' + raw + '"');
+            // raw is e.g. "€0.50 EUR" or "£0.25 GBP"
+            // Extract the leading currency symbol(s) before the first digit
+            var symMatch = raw.match(/^([^\d]+)/);
+            if (symMatch) displayCurrency = symMatch[1].trim();
             var numeric = raw.replace(/[^\d.]/g, '');
             minPrice = parseFloat(numeric) || 0;
-            log('readModalMinPrice: resolved minPrice = ' + minPrice);
+            log('readModalMinPrice: resolved minPrice=' + minPrice + ' displayCurrency="' + displayCurrency + '"');
         } catch (e) {
             log('readModalMinPrice: ko.dataFor failed: ' + e);
         }
@@ -168,7 +193,6 @@
             log('readModalMinPrice: closing via "' + (closer.className || closer.tagName) + '"');
             closer.click();
         } else {
-            // Last resort: click the backdrop
             log('readModalMinPrice: no close button found — clicking backdrop');
             var backdrop =
                 document.querySelector('.lightbox-parent') ||
@@ -177,7 +201,7 @@
         }
         await wait(300);
 
-        return minPrice;
+        return { minPrice: minPrice, displayCurrency: displayCurrency };
     }
 
     // Low-level POST to /cart/cb.
@@ -234,12 +258,11 @@
             return { ok: false, parsed: addResult.parsed };
         }
 
-        var currency = addResult.parsed.currency || '';
         return {
             ok:         true,
             parsed:     addResult.parsed,
             libraryMin: tb.minPrice,
-            currency:   currency,
+            currency:   tb.currency,   // from data-tralbum, not the API response
         };
     }
 
@@ -322,19 +345,22 @@
             advance(); return;
         }
         log('Step 3: title="' + tb.title + '" type=' + tb.itemType +
-            ' id=' + tb.itemId + ' needsModal=' + tb.needsModal + ' minPrice=' + tb.minPrice);
+            ' id=' + tb.itemId + ' needsModal=' + tb.needsModal +
+            ' minPrice=' + tb.minPrice + ' currency=' + tb.currency);
 
         // Step 4: NYP releases only — open the modal to read absoluteMinCurrency
         // from the Knockout viewmodel, then close it before any API call.
+        var displayCurrency = currencyDisplay(tb.currency);
         if (tb.needsModal) {
             log('Step 4: NYP release — reading library minimum from modal…');
-            var modalMin = await readModalMinPrice(digitalItem);
-            log('Step 4: modal minimum = ' + modalMin);
-            if (modalMin === 0) {
+            var modalResult = await readModalMinPrice(digitalItem);
+            if (!modalResult || modalResult.minPrice === 0) {
                 showBanner('⚠️ Could not read price for "' + tb.title + '" — skipping.', '#e67e22');
                 advance(); return;
             }
-            tb.minPrice = modalMin;
+            tb.minPrice     = modalResult.minPrice;
+            displayCurrency = modalResult.displayCurrency || displayCurrency;
+            log('Step 4: modal minimum = ' + tb.minPrice + ' ' + displayCurrency);
         }
 
         log('Step 5: submitting to cart at ' + tb.minPrice.toFixed(2) + '…');
@@ -343,7 +369,7 @@
         var result = await addToCart(tb);
 
         if (result.ok) {
-            showBanner('✅ Added "' + tb.title + '" at ' + result.currency + ' ' +
+            showBanner('✅ Added "' + tb.title + '" at ' + displayCurrency +
                        result.libraryMin.toFixed(2) + ' (' + queue.length + ' left)', '#27ae60');
         } else {
             var errMsg = '';
