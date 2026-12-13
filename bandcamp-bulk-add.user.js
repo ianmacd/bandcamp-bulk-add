@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      3.6
+// @version      3.7
 // @description  On a Bandcamp artist /music page, queues every digital release
 //               and opens the native "Buy Now" modal for each one in sequence,
 //               automatically entering the correct minimum purchase price and
@@ -74,31 +74,27 @@
         banner.textContent = msg;
     }
 
-    // Set #userPrice and dispatch the UIEvent Bandcamp listens for.
-    // Mirrors the confirmed-working approach from BC: do free downloads. [^1]
+    // Use Bandcamp's own page-level jQuery $ to set #userPrice.               // ← KEY FIX
+    // The working BC: do free downloads script uses $() throughout —           // ← KEY FIX
+    // jQuery's .click() fires regardless of visibility or disabled state,      // ← KEY FIX
+    // unlike native DOM .click() which respects both.                          // ← KEY FIX
     function setPriceInput(value) {
-        const el = document.querySelector('#userPrice');
-        if (!el) return false;
-        el.value = value;
-        el.dispatchEvent(new UIEvent('change', {
-            view: window, bubbles: true, cancelable: true
-        }));
+        const el = $('#userPrice');                                              // ← KEY FIX
+        if (!el || el.length === 0) return false;                               // ← KEY FIX
+        el[0].value = value;                                                    // ← KEY FIX
+        el[0].dispatchEvent(new UIEvent('change', {                             // ← KEY FIX
+            view: window, bubbles: true, cancelable: true                       // ← KEY FIX
+        }));                                                                    // ← KEY FIX
         return true;
     }
 
-    // Fire both checkout clicks unconditionally — exactly as the working script
-    // does. [^1] On paid items the free-download click does nothing;
-    // on free items the checkout click does nothing.                            // ← KEY FIX
-    function fireCheckoutClicks() {                                              // ← KEY FIX
-        const freeLink    = document.querySelector(                              // ← KEY FIX
-            '.download-panel-free-download-link'                                 // ← KEY FIX
-        );                                                                       // ← KEY FIX
-        const checkoutBtn = document.querySelector(                              // ← KEY FIX
-            '#downloadButtons_download button.download-panel-checkout-button'    // ← KEY FIX
-        );                                                                       // ← KEY FIX
-        if (freeLink)      freeLink.click();                                     // ← KEY FIX
-        if (checkoutBtn)   checkoutBtn.click();                                  // ← KEY FIX
-    }                                                                            // ← KEY FIX
+    // Click the checkout and free-download buttons via Bandcamp's jQuery.      // ← KEY FIX
+    // Mirrors the exact sequence in BC: do free downloads [^1]:     // ← KEY FIX
+    // both clicks fire unconditionally — whichever button is absent is a no-op.
+    function fireCheckoutClicks() {                                             // ← KEY FIX
+        $('.download-panel-free-download-link').click();                        // ← KEY FIX
+        $('#downloadButtons_download button.download-panel-checkout-button').click(); // ← KEY FIX
+    }                                                                           // ← KEY FIX
 
     // Read the minimum price from Bandcamp's validation message after entering 0.
     // Returns the minimum as a string (e.g. "0.50"), or "0" if none found.
@@ -229,8 +225,7 @@
         const isNYP       = btnText.includes('name your price');
         const isFree      = btnText.includes('free download');
 
-        // 4. Handle genuinely free releases — click and move on immediately.
-        //    No modal or price input will appear for these.
+        // 4. Handle genuinely free releases — no modal or price input appears.
         if (isFree) {
             showBanner(`📥 Free release — "${titleText}" (${queue.length} left after this)`);
             const freeBtn =
@@ -243,7 +238,7 @@
         }
 
         // 5. For fixed-price items, read minimum_price from data-tralbum.
-        //    This field is reliable for fixed-price; for NYP it is always 0.
+        //    Reliable for fixed-price only — always 0 for NYP items.
         let fixedMinPrice = null;
         if (!isNYP) {
             try {
@@ -258,42 +253,12 @@
             }
         }
 
-        // 6. Click the Buy Now / Name Your Price button to open the modal
-        const buyBtn =
-            digitalItem.querySelector('button.buy-link.download-link') ||
-            digitalItem.querySelector('button.download-link.buy-link') ||
-            digitalItem.querySelector('button.buy-now-button')          ||
-            digitalItem.querySelector('button[class*="buy"]')           ||
-            compoundBtn?.querySelector('button')                        ||
-            digitalItem.querySelector('.ft.compound-button a');
-
-        if (!buyBtn) {
-            showBanner('⚠️ Could not find Buy Now button — skipping.', '#e67e22');
-            advance(); return;
-        }
-
+        // 6. Click the Buy Now / Name Your Price button to open the modal.
+        //    Use Bandcamp's jQuery $ for the click [^1].
         showBanner(`🛒 Opening modal for "${titleText}"…`);
-        buyBtn.click();
+        $('button.buy-link.download-link').click();                             // ← KEY FIX
 
-        // 7. Wait for the price input to appear, then set price and click.     // ← KEY FIX
-        //
-        //    The entire checkout sequence below mirrors the confirmed-working
-        //    BC: do free downloads script [^1], which uses fixed
-        //    setTimeout delays and fires both clicks unconditionally:
-        //
-        //    FIXED-PRICE PATH:
-        //      t+300ms  → set price to fixedMinPrice, dispatch UIEvent("change")
-        //      t+800ms  → fire both clicks (free-download click is a no-op)
-        //
-        //    NYP PATH — two-pass:
-        //      t+300ms  → set price to "0", dispatch UIEvent("change")
-        //      t+1000ms → read Bandcamp's validation text to find minimum
-        //      t+1200ms → re-enter correct minimum (if > 0)
-        //      t+1700ms → fire both clicks
-        //
-        //    Both paths fire fireCheckoutClicks() unconditionally. No branching
-        //    on which button exists — this matches the working reference script.
-
+        // 7. Wait for the price input to appear, then set price and click.
         try { await waitForElement('#userPrice'); }
         catch {
             showBanner('⚠️ Price input did not appear — skipping.', '#e67e22');
@@ -307,36 +272,31 @@
 
             await wait(300);
             setPriceInput(price);
+            await wait(500);
 
-            await wait(500);                                                     // ← KEY FIX
             showBanner(`🛒 Clicking Add to Cart for "${titleText}"…`);
             fireCheckoutClicks();                                                // ← KEY FIX
 
         } else {
             // ── PATH B: NYP — two-pass with fixed delays ─────────────────────
-            showBanner(`🔍 NYP — probing minimum for "${titleText}"…`);
-
-            // Pass 1: enter 0 to trigger Bandcamp's validation message
+            // Pass 1: enter 0 to trigger Bandcamp's own validation message
             await wait(300);
             setPriceInput('0');
 
-            // Wait long enough for Bandcamp to render the validation text
-            await wait(800);                                                     // ← KEY FIX
+            // Wait for Bandcamp to render validation text (NYP-with-floor)
+            // or the free download link (NYP-no-minimum)
+            await wait(800);
 
             const minimum = parseValidationMinimum();
 
             if (minimum !== '0') {
-                // NYP-with-floor: re-enter the correct minimum
-                showBanner(`💰 NYP minimum is ${minimum} — entering for "${titleText}" (${queue.length} left after this)`);
+                showBanner(`💰 NYP minimum is ${minimum} — "${titleText}" (${queue.length} left after this)`);
                 setPriceInput(minimum);
-                await wait(500);                                                 // ← KEY FIX
+                await wait(500);
             } else {
-                // NYP-no-minimum: 0 is correct
                 showBanner(`📥 Free NYP — entering 0 for "${titleText}" (${queue.length} left after this)`);
             }
 
-            // Fire both clicks unconditionally — free click handles the $0
-            // case; checkout click handles the paid case. [^1]
             showBanner(`🛒 Clicking checkout for "${titleText}"…`);
             fireCheckoutClicks();                                                // ← KEY FIX
         }
