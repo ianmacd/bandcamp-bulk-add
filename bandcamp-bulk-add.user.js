@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      4.3
+// @version      4.4
 // @description  Queues every digital release on a Bandcamp /music page and, for
 //               each one, enters the correct minimum price and clicks the
 //               "Download Now" (Add to Cart) button.
@@ -43,25 +43,25 @@
         });
     }
 
-    // Wait for #downloadButtons_download to become visible.                     // ← KEY FIX
-    // Knockout sets style.display to show/hide this container after validating  // ← KEY FIX
-    // the price. We observe the style attribute directly.                       // ← KEY FIX
+    // Wait for #downloadButtons_download to become visible.
+    // Knockout's validate_display_price() toggles its display style.
+    // We observe the style attribute directly rather than polling.
     function waitForCheckoutVisible(timeoutMs) {
         timeoutMs = timeoutMs || 8000;
         return new Promise(function (resolve, reject) {
             var container = document.querySelector('#downloadButtons_download');
             if (!container) { reject(new Error('No #downloadButtons_download')); return; }
-            // Already visible?
-            if (container.style.display !== 'none' && container.style.display !== '') {
-                resolve(container); return;
-            }
+            if (container.style.display !== 'none') { resolve(container); return; }
             var obs = new MutationObserver(function () {
                 if (container.style.display !== 'none') {
                     obs.disconnect(); resolve(container);
                 }
             });
             obs.observe(container, { attributes: true, attributeFilter: ['style'] });
-            setTimeout(function () { obs.disconnect(); reject(new Error('Timeout waiting for checkout container')); }, timeoutMs);
+            setTimeout(function () {
+                obs.disconnect();
+                reject(new Error('Timeout: checkout container never became visible'));
+            }, timeoutMs);
         });
     }
 
@@ -84,19 +84,33 @@
         console.log('[BC-Cart]', msg);
     }
 
-    // Set the Knockout-controlled #userPrice input correctly.                   // ← KEY FIX
-    //                                                                           // ← KEY FIX
-    // The buy modal uses Knockout.js (tko variant), not React. Knockout's       // ← KEY FIX
-    // value binding observes the 'input' event to update its internal           // ← KEY FIX
-    // observable, and fires validate_display_price() on 'blur'. The sequence:  // ← KEY FIX
-    //   focus → set value → dispatch 'input' → blur                            // ← KEY FIX
-    // is what makes Knockout accept the value and show #downloadButtons_download.
-    function setKnockoutInputValue(el, value) {                                  // ← KEY FIX
-        el.focus();                                                              // ← KEY FIX
-        el.value = value;                                                        // ← KEY FIX
-        el.dispatchEvent(new Event('input', { bubbles: true }));                 // ← KEY FIX
-        el.blur();                                                               // ← KEY FIX
-    }                                                                            // ← KEY FIX
+    // Set the Knockout-controlled #userPrice input.
+    //
+    // Knockout's binding is: event: { change: function(){ validate_display_price(); } }
+    // [confirmed from diagnostic, file 3 line 142]
+    //
+    // The user confirmed that manually deleting the field content and re-entering
+    // the value makes the checkout button appear. Our script must mirror this:
+    //
+    //   1. focus()
+    //   2. Clear to ''  → fire 'input' + 'change'  (Knockout sees: had-value → empty)
+    //   3. Set to price → fire 'input' + 'change'  (Knockout sees: empty → valid-price)
+    //   4. blur()                                   (native change fires; validate_display_price runs)
+    //
+    // This is the only sequence that reliably makes #downloadButtons_download visible.
+    function setPriceInput(el, value) {
+        el.focus();
+        // Step 1: clear the field
+        el.value = '';
+        el.dispatchEvent(new Event('input',  { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        // Step 2: enter the price
+        el.value = value;
+        el.dispatchEvent(new Event('input',  { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        // Step 3: leave the field — triggers Knockout's change handler
+        el.blur();
+    }
 
     // ── Phase 1: /music page ──────────────────────────────────────────────────────
 
@@ -168,8 +182,10 @@
         var title   = titleEl ? titleEl.textContent.trim() : '(unknown)';
 
         // 3. Read minimum price from data-tralbum.
-        //    minimum_price_nonzero is the reliable floor for all item types.
-        //    If null/absent, the item is genuinely free (price stays '0').
+        //    minimum_price_nonzero is the correct floor for all item types.
+        //    Confirmed: NYP item has minimum_price=0, minimum_price_nonzero=7.
+        //               Fixed item has minimum_price=7, minimum_price_nonzero=7.
+        //    minimum_price_nonzero is always the right field. [files 1 & 2]
         var price = '0';
         try {
             var scriptEl = document.querySelector('script[data-tralbum]');
@@ -185,9 +201,9 @@
             }
         } catch (e) { console.warn('[BC-Cart] data-tralbum error:', e); }
 
-        // 4. Find the "Buy Digital Album" button — scoped to h4.compound-button
-        //    inside digitalItem. This is button #1 of three; the h4 scope
-        //    excludes both the h3 title button (#0) and the gift button (#2).
+        // 4. Find the "Buy Digital Album" button — scoped to h4.compound-button.
+        //    This is button #1 of three; the h4 scope excludes the h3 title
+        //    button (#0) and the "Send as Gift" button (#2). [files 1 & 2]
         var compoundH4 = digitalItem.querySelector('h4.compound-button, h4.ft.compound-button');
         var buyBtn     = compoundH4 ? compoundH4.querySelector('button') : null;
         if (!buyBtn) { showBanner('⚠️ Buy button not found — skipping.', '#e67e22'); advance(); return; }
@@ -201,42 +217,41 @@
         try { priceInput = await waitForElement('#userPrice'); }
         catch (_) { showBanner('⚠️ Price input did not appear — skipping.', '#e67e22'); advance(); return; }
 
-        await wait(300);
+        // Brief pause to let the modal fully render before touching the input
+        await wait(400);
 
-        // 7. Set the price using the Knockout-correct event sequence:            // ← KEY FIX
-        //    focus → set value → 'input' event → blur                           // ← KEY FIX
-        //    'blur' triggers Knockout's validate_display_price(), which makes    // ← KEY FIX
-        //    #downloadButtons_download visible when the price is valid.          // ← KEY FIX
+        // 7. Set the price using the clear-then-set sequence.
+        //    This is the only approach that triggers Knockout's change handler
+        //    and makes #downloadButtons_download become visible.
         showBanner('💰 Entering ' + price + ' for "' + title + '" (' + queue.length + ' left after this)');
-        setKnockoutInputValue(priceInput, price);
+        setPriceInput(priceInput, price);
 
-        // 8. Wait for #downloadButtons_download to become visible.               // ← KEY FIX
-        //    Only once it is visible is the "Download Now" button inside         // ← KEY FIX
-        //    it clickable. We observe its style attribute for the change.        // ← KEY FIX
-        var checkoutContainer;
+        // 8. Wait for Knockout to show #downloadButtons_download.
+        //    validate_display_price() runs after the change event and sets
+        //    the container's display style. We observe it directly.
+        var container;
         try {
-            checkoutContainer = await waitForCheckoutVisible(6000);
+            container = await waitForCheckoutVisible(6000);
         } catch (_) {
-            showBanner('⚠️ Checkout container did not appear — skipping.', '#e67e22');
+            showBanner('⚠️ Checkout container never appeared — skipping.', '#e67e22');
             advance(); return;
         }
 
-        // 9. Click the "Download Now" button SCOPED to #downloadButtons_download.// ← KEY FIX
-        //    There are two button.download-panel-checkout-button elements on the  // ← KEY FIX
-        //    page; a global querySelector hits "OK" (the wrong one) first.       // ← KEY FIX
-        //    Scoping to the container gives us "Download Now" — the correct one. // ← KEY FIX
-        var checkoutBtn = checkoutContainer.querySelector('button.download-panel-checkout-button');
+        // 9. Click "Download Now" — the sole button inside #downloadButtons_download.
+        //    Confirmed from diagnostic: one button only, not disabled. [file 3, line 493]
+        //    The "OK" (PayPal) button is outside this container. [file 3, line 497]
+        var checkoutBtn = container.querySelector('button.download-panel-checkout-button');
         if (checkoutBtn) {
             showBanner('🛒 Clicking "Download Now" for "' + title + '"…');
             checkoutBtn.click();
         } else {
-            // Free path: no price input shown, free download link instead
+            // Genuinely free release: free download link appears instead
             var freeLink = document.querySelector('a.download-panel-free-download-link');
             if (freeLink) {
-                showBanner('📥 Free — clicking download link for "' + title + '"…');
+                showBanner('📥 Clicking free download for "' + title + '"…');
                 freeLink.click();
             } else {
-                showBanner('⚠️ No checkout button or free link found — skipping.', '#e67e22');
+                showBanner('⚠️ No button found in checkout container — skipping.', '#e67e22');
             }
         }
 
