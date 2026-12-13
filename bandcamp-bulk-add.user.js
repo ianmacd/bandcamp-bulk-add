@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      7.48
+// @version      7.49
 // @description  Queues every digital release on a Bandcamp /music page and POSTs
 //               each directly to the Bandcamp cart API — no modal interaction
 //               except for NYP releases, where the modal is opened briefly to
@@ -21,7 +21,7 @@
 //                 2. DOM: leading symbol before first digit (e.g. "£9.99")
 //                 3. DOM: trailing symbol after last digit, excluding audio
 //                    format words (e.g. "84 kr" but not "16-bit FLAC")
-//                 4. cart_data.items[n].currency from the req=add response
+//                 4. cart_data.items[n].currency from a full-cart req=add reply
 //                 5. ISO_SYMBOLS fallback map
 //               An Abort button is shown during queue processing.
 //               On individual album/track pages a button is injected directly
@@ -56,15 +56,17 @@
 //               v7.45: added "name your price" DOM-text NYP detection.
 //               v7.46: removed minimum_price == 0 as an NYP signal; all
 //               .buyItemExtra elements checked; modal fallback; extra logging.
-//               v7.47: cart-wipe protection (every req=add reply validated; queue
-//               halted if the cart comes back empty or shrinks); single-release
-//               mode with amber warning when the current release is not in the
-//               linked grid; digital-item HTML logged when no .buyItemExtra.
-//               v7.48: free e-mail downloads are now skipped (see above) and
-//               counted separately in the summary. Observed trigger: a track
-//               whose data-tralbum said minimum_price=1.5, download_pref=1 but
-//               whose page offered only a "Free Download" (e-mail) button;
-//               posting it to the cart coincided with the cart being emptied.
+//               v7.47: cart-wipe protection; single-release mode with amber
+//               warning; digital-item HTML logged when no .buyItemExtra.
+//               v7.48: free e-mail downloads are skipped and counted separately.
+//               v7.49: fixed a false cart-wipe detection. Bandcamp answers
+//               req=add in two shapes: a full-cart reply ("resync":true with
+//               cart_data.items) and an incremental reply (id, sync_num,
+//               subtotal, no cart_data). v7.47/7.48 treated the latter as an
+//               empty cart. The incremental reply is now accepted, and counts
+//               as a wipe only if its subtotal is 0 or falls below the previous
+//               add's subtotal. Unrecognised replies count as a failed release
+//               rather than a wipe, with the full reply logged.
 // @author       You
 // @match        *://*.bandcamp.com/music
 // @match        *://*.bandcamp.com/album/*
@@ -89,6 +91,7 @@
     const NEXT_KEY      = 'bc_cart_next';
     const DELAY_KEY     = 'bc_cart_delay';
     const CARTCOUNT_KEY = 'bc_cart_count';
+    const SUBTOTAL_KEY  = 'bc_cart_subtotal';
     const DELAY_DEFAULT = 1500;
 
     const STAT_ADDED  = 'bc_stat_added';
@@ -113,7 +116,7 @@
 
     // ── Logging ──────────────────────────────────────────────────────────────────
 
-    function log(msg) { console.log('[BC-Cart v7.48] ' + msg); }
+    function log(msg) { console.log('[BC-Cart v7.49] ' + msg); }
     function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
 
     // ── Stat helpers ─────────────────────────────────────────────────────────────
@@ -128,6 +131,11 @@
         GM_setValue(STAT_NODIG,  0);
         GM_setValue(STAT_FAILED, 0);
         GM_setValue(STAT_FREE,   0);
+    }
+
+    function resetCartTracking() {
+        GM_deleteValue(CARTCOUNT_KEY);
+        GM_deleteValue(SUBTOTAL_KEY);
     }
 
     function buildSummary() {
@@ -253,7 +261,7 @@
         GM_deleteValue(ACTIVE_KEY);
         GM_deleteValue(TOTAL_KEY);
         GM_deleteValue(NEXT_KEY);
-        GM_deleteValue(CARTCOUNT_KEY);
+        resetCartTracking();
         GM_deleteValue(STAT_ADDED);
         GM_deleteValue(STAT_OWNED);
         GM_deleteValue(STAT_NODIG);
@@ -642,12 +650,23 @@
         });
     }
 
-    // addToCart validates the server's reply:
-    //   - cart_data.items must be a non-empty array, otherwise the server has
-    //     returned a blank cart → { ok:false, wiped:true }
-    //   - the item count must not be lower than after the previous add
-    //     → { ok:false, wiped:true }
-    //   - the item just added must be present → otherwise { ok:false, wiped:false }
+    // addToCart validates the server's reply. Bandcamp answers req=add in two
+    // shapes:
+    //
+    //   A. Full-cart reply ("resync":true, cart_data{state,sync_num,items[…]}).
+    //      Checked as follows:
+    //        - cart_data.items must be a non-empty array, otherwise the cart is
+    //          blank                                      → wiped:true
+    //        - the item count must not be lower than after the previous add
+    //                                                     → wiped:true
+    //        - the item just added must be present        → else wiped:false
+    //
+    //   B. Incremental reply (id, sync_num, subtotal; no cart_data). This is a
+    //      normal success. It lists no items, so the only available check is the
+    //      running subtotal: 0 or below, or lower than after the previous add,
+    //      means the cart has been emptied or replaced → wiped:true
+    //
+    // Any other shape is a failed release (wiped:false), not a wipe.
     async function addToCart(tb) {
         var typeCode = itemTypeCode(tb.itemType);
 
@@ -668,46 +687,85 @@
             return { ok: false, parsed: result.parsed };
         }
 
-        var items = null;
-        try { items = result.parsed.cart_data.items; } catch (_) {}
-        var itemCount = Array.isArray(items) ? items.length : 0;
-        var prevCount = parseInt(GM_getValue(CARTCOUNT_KEY, ''), 10);
+        var reply = result.parsed;
+        var cd    = reply.cart_data;
 
-        if (itemCount === 0) {
-            return {
-                ok: false, wiped: true, parsed: result.parsed,
-                reason: 'the server returned a cart containing no items',
-            };
-        }
-        if (!isNaN(prevCount) && itemCount < prevCount) {
-            return {
-                ok: false, wiped: true, parsed: result.parsed,
-                reason: 'the cart shrank from ' + prevCount + ' to ' + itemCount + ' item(s)',
-            };
-        }
-        GM_setValue(CARTCOUNT_KEY, itemCount);
-        log('addToCart: cart now holds ' + itemCount + ' item(s)');
+        // ── Shape A: full-cart reply ──
+        if (cd && typeof cd === 'object') {
+            var items = Array.isArray(cd.items) ? cd.items : [];
+            var itemCount = items.length;
+            var prevCount = parseInt(GM_getValue(CARTCOUNT_KEY, ''), 10);
 
-        var present = items.some(function (it) {
-            return String(it.item_id) === String(tb.itemId);
-        });
-        if (!present) {
-            return {
-                ok: false, wiped: false, parsed: result.parsed,
-                reason: 'the item is not in the cart returned by the server',
-            };
-        }
-
-        var cartCurrency = '';
-        for (var i = 0; i < items.length; i++) {
-            if (String(items[i].item_id) === String(tb.itemId)) {
-                cartCurrency = items[i].currency || '';
-                log('addToCart: cart_data item currency = "' + cartCurrency + '"');
-                break;
+            if (itemCount === 0) {
+                return {
+                    ok: false, wiped: true, parsed: reply,
+                    reason: 'the server returned a cart containing no items',
+                };
             }
+            if (!isNaN(prevCount) && itemCount < prevCount) {
+                return {
+                    ok: false, wiped: true, parsed: reply,
+                    reason: 'the cart shrank from ' + prevCount + ' to ' + itemCount + ' item(s)',
+                };
+            }
+            GM_setValue(CARTCOUNT_KEY, itemCount);
+            log('addToCart: full-cart reply; cart now holds ' + itemCount + ' item(s)');
+
+            var present = items.some(function (it) {
+                return String(it.item_id) === String(tb.itemId);
+            });
+            if (!present) {
+                return {
+                    ok: false, wiped: false, parsed: reply,
+                    reason: 'the item is not in the cart returned by the server',
+                };
+            }
+
+            var cartCurrency = '';
+            for (var i = 0; i < items.length; i++) {
+                if (String(items[i].item_id) === String(tb.itemId)) {
+                    cartCurrency = items[i].currency || '';
+                    log('addToCart: cart_data item currency = "' + cartCurrency + '"');
+                    break;
+                }
+            }
+
+            return { ok: true, parsed: reply, libraryMin: tb.minPrice, cartCurrency: cartCurrency };
         }
 
-        return { ok: true, parsed: result.parsed, libraryMin: tb.minPrice, cartCurrency: cartCurrency };
+        // ── Shape B: incremental reply ──
+        var subtotal = parseFloat(reply.subtotal);
+        if (reply.id != null && reply.sync_num != null && !isNaN(subtotal)) {
+            var prevSub = parseFloat(GM_getValue(SUBTOTAL_KEY, ''));
+
+            if (subtotal <= 0) {
+                return {
+                    ok: false, wiped: true, parsed: reply,
+                    reason: 'the server reported a cart subtotal of ' + subtotal,
+                };
+            }
+            if (!isNaN(prevSub) && subtotal < prevSub - 0.005) {
+                return {
+                    ok: false, wiped: true, parsed: reply,
+                    reason: 'the cart subtotal fell from ' + prevSub + ' to ' + subtotal,
+                };
+            }
+            GM_setValue(SUBTOTAL_KEY, subtotal);
+            log('addToCart: incremental reply; cart row id=' + reply.id +
+                ' sync_num=' + reply.sync_num + ' subtotal=' + subtotal);
+
+            // The reply's "currency" is the cart's display currency, not the
+            // item's, so it is deliberately not returned as cartCurrency.
+            return { ok: true, parsed: reply, libraryMin: tb.minPrice, cartCurrency: '' };
+        }
+
+        // ── Unrecognised shape ──
+        log('addToCart: unrecognised reply shape: ' +
+            JSON.stringify(reply).substring(0, 1000));
+        return {
+            ok: false, wiped: false, parsed: reply,
+            reason: 'the server reply was not in a recognised format',
+        };
     }
 
     // ── Empty-cart helpers ───────────────────────────────────────────────────────
@@ -1036,7 +1094,7 @@
                 GM_setValue(ACTIVE_KEY,   '1');
                 GM_setValue(TOTAL_KEY,    urls2.length);
                 GM_setValue(NEXT_KEY,     urls2[0]);
-                GM_deleteValue(CARTCOUNT_KEY);
+                resetCartTracking();
                 resetStats();
                 showBanner('▶ Queued ' + urls2.length + ' release(s). Starting…');
                 setTimeout(function () { location.href = urls2[0]; }, 800);
@@ -1228,7 +1286,7 @@
                 GM_setValue(QUEUE_KEY,   JSON.stringify(queueRest));
                 GM_setValue(ACTIVE_KEY,  '1');
                 GM_setValue(TOTAL_KEY,   fromHereTotal);
-                GM_deleteValue(CARTCOUNT_KEY);
+                resetCartTracking();
                 resetStats();
 
                 if (single) {
