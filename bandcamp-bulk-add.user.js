@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
-// @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      7.83
+// @namespace    https://github.com/ianmacd/bandcamp-bulk-add
+// @version      7.84
 // @description  Queues every digital release on a Bandcamp /music page and POSTs
 //               each directly to the Bandcamp cart API. The buy dialog is never
 //               opened: the minimum for a name-your-price release is read from
@@ -390,7 +390,17 @@
 //               the code can be stored under that domain ("store.echoesblue.com=
 //               CODE"); the key format already allows dots. discountCandidates
 //               now logs which hosts it considered.
-// @author       You
+//               v7.84: first public version, published on GitHub at
+//               https://github.com/ianmacd/bandcamp-bulk-add. Header only: new
+//               @namespace (so Tampermonkey treats this as a new script; see
+//               the README), @author, @license MIT, @homepageURL, @supportURL,
+//               and @updateURL/@downloadURL for automatic updates from GitHub.
+// @author       Ian Macdonald
+// @license      MIT
+// @homepageURL  https://github.com/ianmacd/bandcamp-bulk-add
+// @supportURL   https://github.com/ianmacd/bandcamp-bulk-add/issues
+// @updateURL    https://raw.githubusercontent.com/ianmacd/bandcamp-bulk-add/main/bandcamp-bulk-add.user.js
+// @downloadURL  https://raw.githubusercontent.com/ianmacd/bandcamp-bulk-add/main/bandcamp-bulk-add.user.js
 // @match        *://*.bandcamp.com
 // @match        *://*.bandcamp.com/music
 // @match        *://*.bandcamp.com/album/*
@@ -659,7 +669,7 @@
     // ── Logging ──────────────────────────────────────────────────────────────────
 
     function log(msg) {
-        console.log('[BC-Cart v7.83] ' + msg);
+        console.log('[BC-Cart v7.84] ' + msg);
         // Remember why the in-place side-cart update failed (shown after a
         // fallback reload).
         var m = /^(?:updateSideCartInPlace: |refreshSideCart: the in-place update threw: )(.*)$/.exec(msg);

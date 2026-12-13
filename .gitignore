@@ -1,0 +1,15 @@
+# Editor and OS clutter
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Local Claude Code settings
+.claude/settings.local.json
+
+# Development chat exports (private; keep out of the public repo)
+*.chat.md
+exports/
