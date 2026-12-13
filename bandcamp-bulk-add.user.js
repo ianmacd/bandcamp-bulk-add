@@ -1,14 +1,14 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      7.19
+// @version      7.20
 // @description  Queues every digital release on a Bandcamp /music page and POSTs
 //               each directly to the Bandcamp cart API — no modal interaction
 //               except for NYP releases, where the modal is opened briefly to
 //               read absoluteMinCurrency from the Knockout viewmodel.
 //               NYP detection: freeDownloadPage != null in data-tralbum.
-//               Currency is resolved from the cart API response, skipping the
-//               session-level USD value to find the item's own currency.
+//               Currency symbol is read from disp_price on the cart item,
+//               which Bandcamp formats correctly for every currency.
 //               Already-owned releases are detected and skipped.
 // @author       You
 // @match        *://*.bandcamp.com/music
@@ -33,7 +33,7 @@
 
     const path = location.pathname.replace(/\/$/, '');
 
-    function log(msg) { console.log('[BC-Cart v7.19] ' + msg); }
+    function log(msg) { console.log('[BC-Cart v7.20] ' + msg); }
     function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
 
     function waitForElement(selector, timeoutMs) {
@@ -83,7 +83,9 @@
         return 'a';
     }
 
-    // Map ISO 4217 codes to display symbols for the success banner.
+    // Map ISO 4217 codes to display symbols — used only as a last resort when
+    // disp_price is absent from the cart response. disp_price is the primary
+    // and authoritative source of the currency symbol for all releases.
     var ISO_SYMBOLS = {
         USD: '$',    EUR: '€',    GBP: '£',  CAD: 'CA$', AUD: 'A$',
         JPY: '¥',   CHF: 'CHF ', SEK: 'kr ', NOK: 'kr ', DKK: 'kr '
@@ -117,8 +119,8 @@
             }
 
             // tb.currency and current.price_currency are not reliably present.
-            // Currency is resolved from the cart API response in addToCart()
-            // and passed back for the banner. This is a best-effort pre-fill only.
+            // The definitive currency symbol comes from disp_price in the cart
+            // API response, resolved in addToCart(). This is a best-effort pre-fill.
             var currency = tb.currency || current.price_currency || '';
 
             log('getTralbumData: freeDownloadPage=' + (tb.freeDownloadPage ? 'SET' : 'null') +
@@ -168,7 +170,7 @@
             var vm = ko.dataFor(input);
             var raw = ko.unwrap(vm.absoluteMinCurrency) || '';
             log('readModalMinPrice: absoluteMinCurrency = "' + raw + '"');
-            // raw is e.g. "€0.50 EUR" or "£0.25 GBP"
+            // raw is e.g. "€0.50 EUR" or "£0.25 GBP" or "kr 0.50 SEK"
             // Extract the leading currency symbol(s) before the first digit
             var symMatch = raw.match(/^([^\d]+)/);
             if (symMatch) displayCurrency = symMatch[1].trim();
@@ -226,15 +228,14 @@
                     var parsed = null;
                     try { parsed = JSON.parse(resp.responseText); } catch (_) {}
                     resolve({
-                        ok:           resp.status >= 200 && resp.status < 300,
-                        status:       resp.status,
-                        parsed:       parsed,
-                        responseText: resp.responseText,
+                        ok:     resp.status >= 200 && resp.status < 300,
+                        status: resp.status,
+                        parsed: parsed,
                     });
                 },
                 onerror: function (err) {
                     log('Cart API network error: ' + JSON.stringify(err));
-                    resolve({ ok: false, status: 0, parsed: null, responseText: '' });
+                    resolve({ ok: false, status: 0, parsed: null });
                 },
             });
         });
@@ -261,43 +262,41 @@
             return { ok: false, parsed: addResult.parsed };
         }
 
-        // Resolve the item's own currency. The session-level cart_data.currency
-        // is always "USD" and must be ignored. We scan all "currency":"XXX"
-        // occurrences in the raw response and use the first non-USD value.
-        // If everything is USD (i.e. this is a genuine USD release), we use that.
-        var currency = tb.currency || '';
-        if (!currency) {
-            try {
-                var items = addResult.parsed.cart_data.items;
-                for (var i = 0; i < items.length; i++) {
-                    if (String(items[i].item_id) === String(tb.itemId)) {
-                        currency = items[i].currency || '';
-                        break;
-                    }
-                }
-            } catch (_) {}
-        }
-        if (!currency && addResult.responseText) {
-            var matches = addResult.responseText.match(/"currency"\s*:\s*"([A-Z]{3})"/g);
-            if (matches) {
-                for (var m = 0; m < matches.length; m++) {
-                    var mc = matches[m].match(/"currency"\s*:\s*"([A-Z]{3})"/);
-                    if (mc && mc[1] !== 'USD') { currency = mc[1]; break; }
-                }
-                // If every occurrence is USD, this is a genuine USD release.
-                if (!currency && matches.length) {
-                    var mc0 = matches[0].match(/"currency"\s*:\s*"([A-Z]{3})"/);
-                    if (mc0) currency = mc0[1];
+        // Read disp_price from the matching cart item — Bandcamp formats this
+        // correctly for every currency, e.g. "£9.99 GBP", "kr 9.99 SEK",
+        // "€0.50 EUR". Extract the leading symbol from it directly rather than
+        // mapping ISO codes, which breaks for currencies like SEK where the
+        // symbol does not match the ISO code.
+        var currency      = tb.currency || '';
+        var displayPrice  = '';
+        try {
+            var items = addResult.parsed.cart_data.items;
+            for (var i = 0; i < items.length; i++) {
+                if (String(items[i].item_id) === String(tb.itemId)) {
+                    currency     = items[i].currency || currency;
+                    displayPrice = items[i].disp_price || '';
+                    break;
                 }
             }
+        } catch (_) {}
+        log('addToCart: currency=' + currency + ' disp_price="' + displayPrice + '"');
+
+        // Extract the leading symbol from disp_price (e.g. "£9.99 GBP" → "£",
+        // "kr 9.99 SEK" → "kr"). Fall back to the ISO_SYMBOLS map if absent.
+        var displaySymbol = '';
+        if (displayPrice) {
+            var symMatch = displayPrice.match(/^([^\d]+)/);
+            if (symMatch) displaySymbol = symMatch[1].trim();
         }
-        log('addToCart: currency resolved to "' + currency + '"');
+        if (!displaySymbol) displaySymbol = currencyDisplay(currency);
+        log('addToCart: displaySymbol="' + displaySymbol + '"');
 
         return {
-            ok:         true,
-            parsed:     addResult.parsed,
-            libraryMin: tb.minPrice,
-            currency:   currency,
+            ok:            true,
+            parsed:        addResult.parsed,
+            libraryMin:    tb.minPrice,
+            currency:      currency,
+            displaySymbol: displaySymbol,
         };
     }
 
@@ -396,8 +395,8 @@
             ' minPrice=' + tb.minPrice + ' currency=' + tb.currency);
 
         // displayCurrency is built from the ISO code in data-tralbum if available.
-        // For non-NYP releases it is updated after the cart call returns, where
-        // the item's own currency is reliably resolved from the API response.
+        // For non-NYP releases it is updated after the cart call returns, using
+        // the symbol extracted from disp_price in the API response.
         var displayCurrency = currencyDisplay(tb.currency);
 
         // Step 4: NYP releases only — open the modal to read absoluteMinCurrency
@@ -420,11 +419,11 @@
         var result = await addToCart(tb);
 
         if (result.ok) {
-            // For non-NYP releases, update displayCurrency from the currency
-            // resolved out of the cart API response, which is more reliable
-            // than data-tralbum for this field.
-            if (!tb.needsModal && result.currency) {
-                displayCurrency = currencyDisplay(result.currency);
+            // For non-NYP releases, use the symbol extracted from disp_price
+            // in the cart response — this is correct for every currency,
+            // including those like SEK where the symbol differs from the ISO code.
+            if (!tb.needsModal && result.displaySymbol) {
+                displayCurrency = result.displaySymbol;
             }
             showBanner('✅ Added "' + tb.title + '" at ' + displayCurrency +
                        result.libraryMin.toFixed(2) + ' (' + queue.length + ' left)', '#27ae60');
