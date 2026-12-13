@@ -1,12 +1,12 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      3.1
+// @version      3.2
 // @description  On a Bandcamp artist /music page, queues every digital release
 //               and opens the native "Buy Now" modal for each one in sequence,
-//               automatically entering the correct minimum purchase price in all
-//               cases: fixed price, NYP with artist-set floor, and NYP with no
-//               minimum. Always enters the minimum needed to add to your library.
+//               automatically entering the correct minimum purchase price and
+//               clicking the checkout button. Handles fixed price, NYP with
+//               artist-set floor, and NYP with no minimum.
 // @author       You
 // @match        *://*.bandcamp.com/music
 // @match        *://*.bandcamp.com/album/*
@@ -24,7 +24,7 @@
     // ─── Configuration ───────────────────────────────────────────────────────────
     const QUEUE_KEY     = 'bc_cart_queue';
     const ACTIVE_KEY    = 'bc_cart_active';
-    const ADVANCE_DELAY = 6000; // ms to wait on each release page before advancing.
+    const ADVANCE_DELAY = 8000; // ms to wait after clicking checkout before advancing.
                                 // Increase if you want more time to review the modal.
     // ─────────────────────────────────────────────────────────────────────────────
 
@@ -35,13 +35,11 @@
         return new Promise((resolve, reject) => {
             const existing = document.querySelector(selector);
             if (existing) { resolve(existing); return; }
-
             const observer = new MutationObserver(() => {
                 const el = document.querySelector(selector);
                 if (el) { observer.disconnect(); resolve(el); }
             });
             observer.observe(document.body, { childList: true, subtree: true });
-
             setTimeout(() => {
                 observer.disconnect();
                 reject(new Error(`Timeout waiting for: ${selector}`));
@@ -76,10 +74,9 @@
     }
 
     // ── Set a React-controlled input's value correctly ────────────────────────────
-    // React intercepts and overrides the native input setter, so a plain
-    // `el.value = x` assignment is silently ignored by the component.
-    // We must invoke the original HTMLInputElement prototype setter, then fire
-    // both 'input' and 'change' events so React re-renders with the new value.
+    // React intercepts the native input setter, so plain `el.value = x` is ignored.
+    // We invoke the original HTMLInputElement prototype setter directly, then fire
+    // 'input' and 'change' events so React re-renders with the new value.
     function setNativeInputValue(el, value) {
         const nativeSetter = Object.getOwnPropertyDescriptor(
             window.HTMLInputElement.prototype, 'value'
@@ -88,6 +85,15 @@
         el.dispatchEvent(new Event('input',  { bubbles: true }));
         el.dispatchEvent(new Event('change', { bubbles: true }));
     }
+
+    // ── Force-click an element that may not be visible ───────────────────────────
+    // Bandcamp's checkout button is not always visible to a normal .click().      // ← NEW
+    // Dispatching a MouseEvent directly bypasses visibility checks.               // ← NEW
+    function forceClick(el) {                                                      // ← NEW
+        el.dispatchEvent(new MouseEvent('click', {                                 // ← NEW
+            bubbles: true, cancelable: true, view: window                         // ← NEW
+        }));                                                                       // ← NEW
+    }                                                                              // ← NEW
 
     // ════════════════════════════════════════════════════════════════════════════
     // PHASE 1 — /music page: collect release URLs and inject the trigger button
@@ -117,39 +123,32 @@
                 const cards = Array.from(
                     document.querySelectorAll('#music-grid li[data-item-id] a[href]')
                 );
-
                 if (cards.length === 0) {
                     showBanner('⚠️ No release cards found in #music-grid.', '#c0392b');
                     return;
                 }
-
                 const origin = location.origin;
                 const urls = [
                     ...new Set(
                         cards
-                            .map(a => {
-                                try { return new URL(a.href, origin).href; }
-                                catch { return null; }
-                            })
+                            .map(a => { try { return new URL(a.href, origin).href; } catch { return null; } })
                             .filter(Boolean)
                     )
                 ];
-
                 GM_setValue(QUEUE_KEY,  JSON.stringify(urls));
                 GM_setValue(ACTIVE_KEY, '1');
                 showBanner(`▶ Starting queue of ${urls.length} release(s)…`);
                 setTimeout(() => { location.href = urls[0]; }, 800);
             });
 
-        }).catch(() => {
-            console.warn('[BC Cart] #music-grid not found on /music page.');
-        });
+        }).catch(() => console.warn('[BC Cart] #music-grid not found on /music page.'));
 
         return;
     }
 
     // ════════════════════════════════════════════════════════════════════════════
-    // PHASE 2 — Individual release page: click buy, detect minimum, fill price
+    // PHASE 2 — Individual release page: click buy, detect minimum, fill price,
+    //           then click the checkout button
     // ════════════════════════════════════════════════════════════════════════════
 
     if (GM_getValue(ACTIVE_KEY, '') !== '1') return;
@@ -219,19 +218,19 @@
             advance(); return;
         }
 
-        // 5. Determine the minimum price to add the release to the library.
+        // 5. Determine the minimum price from data-tralbum.                      // ← FIXED
         //
-        //    Bandcamp embeds pricing data in a <script data-tralbum="..."> tag.
-        //    (The old window.TralbumData global no longer exists.)
+        //    The correct field is minimum_price — it is the actual floor the
+        //    buyer must pay, and is present for every release type:
         //
-        //    current.minimum_price_nonzero — per-release "add to collection" minimum.
-        //      Can be as low as $0.25 / £0.25, or any other artist-set value.
-        //      null/0 only for genuine NYP-no-minimum releases.
-        //    current.minimum_price         — explicit artist floor; fallback for
-        //      fixed-price items where minimum_price_nonzero may be null.
-        //    Input placeholder / value     — DOM-level fallback.
-        //    "0"                           — genuine NYP-no-minimum; accepted by
-        //      Bandcamp and still adds the release to your library.
+        //      minimum_price = 0,  is_set_price = 0  → NYP, no minimum → enter "0"
+        //      minimum_price > 0,  is_set_price = 0  → NYP with floor  → enter it
+        //      minimum_price > 0,  is_set_price = 1  → fixed price     → enter it
+        //
+        //    minimum_price_nonzero is NOT used: it is null for fixed-price albums
+        //    and was causing the incorrectly high values reported.                // ← FIXED
+        //
+        //    set_price is the display/suggested price — do NOT use it as minimum.// ← FIXED
 
         let minPrice = '0';
 
@@ -241,19 +240,13 @@
             const current  = tralbum?.current;
 
             if (current) {
-                const nonzero = parseFloat(current.minimum_price_nonzero);
-                const minimum = parseFloat(current.minimum_price);
+                const minimum = parseFloat(current.minimum_price);               // ← FIXED
 
-                if (!isNaN(nonzero) && nonzero > 0) {
-                    // Primary: per-release "add to collection" minimum.
-                    // Correct for NYP-with-floor (any amount) and fixed price.
-                    minPrice = nonzero.toFixed(2);
-                } else if (!isNaN(minimum) && minimum > 0) {
-                    // Secondary: explicit artist floor.
+                if (!isNaN(minimum) && minimum > 0) {
                     minPrice = minimum.toFixed(2);
                 } else {
-                    // Both 0 or null — check the DOM input before accepting
-                    // that this is a genuine NYP-no-minimum release.
+                    // minimum_price is 0 or absent — check the DOM input as a
+                    // last resort before treating as genuine NYP-no-minimum.
                     const placeholder     = priceInput.getAttribute('placeholder');
                     const currentVal      = priceInput.value;
                     const fromPlaceholder = parseFloat(placeholder);
@@ -276,7 +269,40 @@
         priceInput.focus();
         setNativeInputValue(priceInput, minPrice);
 
-        // 7. Advance to the next release after the configured delay
+        // 7. Click the appropriate button after price entry                      // ← NEW
+        //
+        //    Two paths, mirroring Bandcamp's own UI logic:
+        //
+        //    Price = "0" (genuine NYP free):
+        //      Bandcamp shows a "Download Now" link: a.download-panel-free-download-link
+        //      Clicking it adds the item to your library at $0.
+        //
+        //    Price > 0 (any paid amount):
+        //      Bandcamp shows the checkout button: button.download-panel-checkout-button
+        //      This button may not be visible to a normal .click() so we force-click it.
+
+        if (parseFloat(minPrice) === 0) {
+            // NYP free path
+            try {
+                const freeLink = await waitForElement('a.download-panel-free-download-link', 6000);
+                showBanner(`📥 Clicking "Download Now" for free NYP release…`);
+                forceClick(freeLink);
+            } catch {
+                showBanner('⚠️ Free download link did not appear — skipping.', '#e67e22');
+            }
+        } else {
+            // Paid path — wait briefly for React to enable the checkout button
+            // after the price input event fires, then force-click it.
+            try {
+                const checkoutBtn = await waitForElement('button.download-panel-checkout-button', 6000);
+                showBanner(`🛒 Clicking checkout for "${titleText}"…`);
+                forceClick(checkoutBtn);                                          // ← NEW
+            } catch {
+                showBanner('⚠️ Checkout button did not appear — skipping.', '#e67e22');
+            }
+        }
+
+        // 8. Advance to the next release after the configured delay
         setTimeout(advance, ADVANCE_DELAY);
     }
 
