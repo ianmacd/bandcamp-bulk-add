@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      7.38
+// @version      7.39
 // @description  Queues every digital release on a Bandcamp /music page and POSTs
 //               each directly to the Bandcamp cart API — no modal interaction
 //               except for NYP releases, where the modal is opened briefly to
@@ -34,10 +34,11 @@
 //               owned, no digital option, and failed releases.
 //               A small "Empty Cart" button is injected into #sidecartFooter
 //               (Bandcamp's cart slide-out panel) above the checkout button,
-//               visible only when the cart is non-empty.
-//               v7.38: targeting fixed — now uses confirmed Bandcamp cart DOM
-//               IDs (#sidecartFooter, #sidecartContents) discovered from live
-//               page inspection. tagName guard retained.
+//               visible only when the cart is non-empty. Styled to match the
+//               Checkout button. No confirmation prompt. Page reloads after
+//               emptying to reflect the updated cart state.
+//               v7.39: Empty Cart button restyled to match Checkout; confirm()
+//               prompt removed; page reloads after cart is emptied.
 // @author       You
 // @match        *://*.bandcamp.com/music
 // @match        *://*.bandcamp.com/album/*
@@ -82,7 +83,7 @@
 
     // ── Logging ──────────────────────────────────────────────────────────────────
 
-    function log(msg) { console.log('[BC-Cart v7.38] ' + msg); }
+    function log(msg) { console.log('[BC-Cart v7.39] ' + msg); }
     function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
 
     // ── Stat helpers ─────────────────────────────────────────────────────────────
@@ -589,7 +590,6 @@
 
     // ── Empty-cart helpers ───────────────────────────────────────────────────────
 
-    // Fetch all current cart item IDs via req=cart.
     function fetchCartItemIds() {
         return new Promise(function (resolve) {
             cartRequest(['req=cart']).then(function (result) {
@@ -609,7 +609,6 @@
         });
     }
 
-    // Remove a single item from the cart by its cart_item_id.
     function removeCartItem(cartItemId) {
         return cartRequest([
             'req=remove',
@@ -617,23 +616,14 @@
         ]);
     }
 
-    // Inject the "Empty Cart" button into Bandcamp's sidecart panel.
+    // Inject the "Empty Cart" button into #sidecartFooter.
     //
-    // Confirmed live DOM structure (from page inspection):
-    //   DIV#sidecart
-    //     DIV#sidecartReveal
-    //       DIV#sidecartBody
-    //         DIV#sidecartHeader
-    //           H3.title.shopping-cart   ← "Shopping Cart" heading
-    //         DIV#sidecartContents
-    //           DIV#sidecart_item_<id>   ← one per item
-    //         DIV#sidecartFooter         ← ✅ injection point
-    //           DIV#sidecartSummary
-    //           A#sidecartCheckout       ← "Checkout" button
-    //
-    // The button is inserted as the first child of #sidecartFooter, placing
-    // it directly above the summary/checkout row.
-    // Visibility is driven by watching #sidecartContents for item divs.
+    // v7.39 changes:
+    //   • Styled to match Bandcamp's own #sidecartCheckout button
+    //     (green background, white text, full-width, bold).
+    //   • No confirm() prompt — acts immediately.
+    //   • Calls location.reload() after emptying so the cart panel
+    //     visually reflects the now-empty state.
 
     function injectEmptyCartButton() {
         var FOOTER_ID   = 'sidecartFooter';
@@ -652,35 +642,38 @@
         function doInject(footer) {
             var btn = document.createElement('button');
             btn.id          = 'bc-empty-cart-btn';
-            btn.textContent = 'Empty cart';
+            btn.textContent = 'Empty Cart';
+
+            // Styled to match Bandcamp's #sidecartCheckout anchor button:
+            // full-width, green background, white text, bold, rounded.
             Object.assign(btn.style, {
                 display:       'block',
                 width:         '100%',
-                marginBottom:  '8px',
-                padding:       '4px 0',
-                fontSize:      '11px',
-                lineHeight:    '1.5',
-                cursor:        'pointer',
-                border:        '1px solid #aaa',
-                borderRadius:  '3px',
-                background:    'transparent',
-                color:         '#999',
+                marginBottom:  '6px',
+                padding:       '10px 0',
+                fontSize:      '14px',
+                fontWeight:    'bold',
                 fontFamily:    'inherit',
+                lineHeight:    '1.4',
                 textAlign:     'center',
-                opacity:       '0.75',
-                transition:    'opacity 0.15s',
+                cursor:        'pointer',
+                border:        'none',
+                borderRadius:  '4px',
+                background:    '#4ea64e',
+                color:         '#fff',
                 boxSizing:     'border-box',
+                transition:    'background 0.15s',
             });
-            btn.addEventListener('mouseover', function () { btn.style.opacity = '1'; });
-            btn.addEventListener('mouseout',  function () { btn.style.opacity = '0.75'; });
+            btn.addEventListener('mouseover', function () {
+                btn.style.background = '#3d8f3d';
+            });
+            btn.addEventListener('mouseout', function () {
+                if (!btn.disabled) btn.style.background = '#4ea64e';
+            });
 
-            // Insert as the first child of #sidecartFooter — above the summary table
-            // and checkout button that Bandcamp renders there.
             footer.insertBefore(btn, footer.firstChild);
             log('injectEmptyCartButton: button injected into #' + FOOTER_ID);
 
-            // Watch #sidecartContents to show/hide based on item presence.
-            // Items are DIVs whose id begins with "sidecart_item_".
             var contents = document.getElementById(CONTENTS_ID);
 
             function syncVisibility() {
@@ -697,57 +690,33 @@
             }
 
             btn.addEventListener('click', async function () {
-                if (!confirm('Empty your Bandcamp cart?\n\nThis will remove all items and cannot be undone.')) {
-                    return;
-                }
-                btn.disabled      = true;
-                btn.textContent   = 'Emptying…';
-                btn.style.opacity = '0.5';
+                btn.disabled        = true;
+                btn.style.background = '#888';
+                btn.textContent      = 'Fetching…';
 
                 log('Empty cart: fetching item IDs…');
                 var ids = await fetchCartItemIds();
 
                 if (!ids.length) {
-                    btn.textContent   = 'Already empty';
-                    setTimeout(function () {
-                        btn.textContent   = 'Empty cart';
-                        btn.disabled      = false;
-                        btn.style.opacity = '0.75';
-                        syncVisibility();
-                    }, 2000);
+                    log('Empty cart: cart already empty.');
+                    location.reload();
                     return;
                 }
 
                 log('Empty cart: removing ' + ids.length + ' item(s)…');
-                var removed = 0;
-                var failed  = 0;
                 for (var i = 0; i < ids.length; i++) {
                     btn.textContent = 'Removing ' + (i + 1) + ' / ' + ids.length + '…';
-                    var res = await removeCartItem(ids[i]);
-                    if (res.ok) { removed++; } else { failed++; }
+                    await removeCartItem(ids[i]);
                     if (i < ids.length - 1) await wait(300);
                 }
 
-                log('Empty cart: done — ' + removed + ' removed, ' + failed + ' failed.');
-
-                btn.textContent   = (failed === 0) ? '✓ Cart emptied'
-                                                   : removed + ' removed, ' + failed + ' failed';
-                btn.style.opacity = '0.5';
-
-                setTimeout(function () {
-                    btn.textContent   = 'Empty cart';
-                    btn.disabled      = false;
-                    btn.style.opacity = '0.75';
-                    syncVisibility();
-                }, 2500);
+                log('Empty cart: done — reloading page.');
+                location.reload();
             });
         }
 
-        // Try immediately (cart may already be in the DOM at document-idle).
         tryInject();
 
-        // Fall back to MutationObserver for cases where the sidecart is
-        // injected lazily after the initial page render.
         if (!injected) {
             var obs = new MutationObserver(function () {
                 tryInject();
