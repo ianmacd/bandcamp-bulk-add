@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      7.63
+// @version      7.64
 // @description  Queues every digital release on a Bandcamp /music page and POSTs
 //               each directly to the Bandcamp cart API — no modal interaction
 //               except for NYP releases, where the modal is opened briefly to
@@ -53,8 +53,11 @@
 //               The banner shows "X of Y" progress during a run.
 //               The delay between releases is adjustable via the Tampermonkey
 //               menu (persisted with GM_setValue).
-//               If the browser is closed or navigates away mid-queue, a resume
-//               prompt is shown on the next album/track page load.
+//               The state of a run (queue, counters and so on) belongs to the
+//               browser tab that started it (see the tab-state section), so
+//               other Bandcamp tabs are not affected by it. If that tab
+//               navigates away mid-queue, a resume prompt is shown on the next
+//               album/track page load in that tab.
 //               A summary banner at the end shows counts of added, already
 //               owned, free e-mail downloads skipped, no digital option, and
 //               failed releases.
@@ -146,6 +149,12 @@
 //               block (readDomIso); an ambiguous symbol is resolved with the
 //               cart reply's currency; and a fallback reload is now reported
 //               in the banner, with the reason, which survives the reload.
+//               v7.64: the state of a run is now kept per browser tab
+//               (GM_getTab / GM_saveTab) instead of in storage shared by all
+//               tabs, so that a run in one tab no longer makes the script in
+//               another Bandcamp tab offer to resume it. The delay setting and
+//               the grid cache remain shared. Where GM_getTab is unavailable
+//               the script falls back to shared storage, as before.
 // @author       You
 // @match        *://*.bandcamp.com/music
 // @match        *://*.bandcamp.com/album/*
@@ -153,6 +162,8 @@
 // @grant        GM_setValue
 // @grant        GM_getValue
 // @grant        GM_deleteValue
+// @grant        GM_getTab
+// @grant        GM_saveTab
 // @grant        GM_registerMenuCommand
 // @grant        GM_xmlhttpRequest
 // @grant        unsafeWindow
@@ -165,16 +176,20 @@
 
     // ── Constants ────────────────────────────────────────────────────────────────
 
+    // Keys that belong to one run, and so to one tab (see the tab-state
+    // section): QUEUE … RELOAD and the STAT_* keys.
     const QUEUE_KEY     = 'bc_cart_queue';
     const ACTIVE_KEY    = 'bc_cart_active';
     const TOTAL_KEY     = 'bc_cart_total';
     const NEXT_KEY      = 'bc_cart_next';
-    const DELAY_KEY     = 'bc_cart_delay';
     const CARTCOUNT_KEY = 'bc_cart_count';
     const SUBTOTAL_KEY  = 'bc_cart_subtotal';
     const DISCOG_KEY    = 'bc_cart_discog_paused';
-    const GRID_KEY      = 'bc_cart_grid_cache';
     const RELOAD_KEY    = 'bc_cart_after_reload';
+
+    // Shared by all tabs, deliberately: a setting and a cache.
+    const DELAY_KEY     = 'bc_cart_delay';
+    const GRID_KEY      = 'bc_cart_grid_cache';
     const DELAY_DEFAULT = 1500;
 
     const STAT_ADDED  = 'bc_stat_added';
@@ -182,6 +197,12 @@
     const STAT_NODIG  = 'bc_stat_nodig';
     const STAT_FAILED = 'bc_stat_failed';
     const STAT_FREE   = 'bc_stat_free';
+
+    const RUN_KEYS = [
+        QUEUE_KEY, ACTIVE_KEY, TOTAL_KEY, NEXT_KEY, CARTCOUNT_KEY, SUBTOTAL_KEY,
+        DISCOG_KEY, RELOAD_KEY,
+        STAT_ADDED, STAT_OWNED, STAT_NODIG, STAT_FAILED, STAT_FREE,
+    ];
 
     const AMBER = '#d68910';
 
@@ -200,6 +221,9 @@
     // the saved banner and status line are still considered current afterwards.
     const RELOAD_DELAY_MS   = 400;
     const RELOAD_MAX_AGE_MS = 30000;
+
+    // How long to wait for the tab object before starting without it.
+    const TAB_WAIT_MS = 3000;
 
     const path = location.pathname.replace(/\/$/, '');
     const isAlbumOrTrack = /^\/(album|track)\//.test(path);
@@ -225,7 +249,7 @@
     // ── Logging ──────────────────────────────────────────────────────────────────
 
     function log(msg) {
-        console.log('[BC-Cart v7.63] ' + msg);
+        console.log('[BC-Cart v7.64] ' + msg);
         // Remember why the in-place side-cart update failed (shown after a
         // fallback reload).
         var m = /^(?:updateSideCartInPlace: |refreshSideCart: the in-place update threw: )(.*)$/.exec(msg);
@@ -233,28 +257,67 @@
     }
     function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
 
+    // ── Tab-scoped state ─────────────────────────────────────────────────────────
+    //
+    // The state of a run (RUN_KEYS) must belong to the tab that started it.
+    // Storage written with GM_setValue is shared by every tab, so a run in one
+    // tab made the script in any other Bandcamp tab think that a run had been
+    // interrupted. Tampermonkey's per-tab object (GM_getTab / GM_saveTab)
+    // lives as long as the tab does and is kept across page loads in that tab,
+    // which is what a run needs, since it moves on by navigating.
+    //
+    // The object is read once at start-up (the callback is asynchronous; see
+    // the end of the script) and kept in memory; every change is written back
+    // at once with GM_saveTab. stGet / stSet / stDel have the same shape as the
+    // GM_ functions they replace. If GM_getTab is not available (another
+    // userscript manager), they simply use the shared storage, as v7.63 did.
+    //
+    // Consequence: a run cannot be resumed after its tab has been closed.
+
+    var TAB_SCOPED = (typeof GM_getTab === 'function' && typeof GM_saveTab === 'function');
+    var tabState   = {};
+
+    function stGet(key, def) {
+        if (!TAB_SCOPED) return GM_getValue(key, def);
+        return Object.prototype.hasOwnProperty.call(tabState, key) ? tabState[key] : def;
+    }
+
+    function stSet(key, value) {
+        if (!TAB_SCOPED) { GM_setValue(key, value); return; }
+        tabState[key] = value;
+        GM_saveTab(tabState);
+    }
+
+    function stDel(key) {
+        if (!TAB_SCOPED) { GM_deleteValue(key); return; }
+        if (Object.prototype.hasOwnProperty.call(tabState, key)) {
+            delete tabState[key];
+            GM_saveTab(tabState);
+        }
+    }
+
     // ── Stat helpers ─────────────────────────────────────────────────────────────
 
     function incStat(key) {
-        GM_setValue(key, (parseInt(GM_getValue(key, 0), 10) || 0) + 1);
+        stSet(key, (parseInt(stGet(key, 0), 10) || 0) + 1);
     }
 
     function getStat(key) {
-        return parseInt(GM_getValue(key, 0), 10) || 0;
+        return parseInt(stGet(key, 0), 10) || 0;
     }
 
     function resetStats() {
-        GM_setValue(STAT_ADDED,  0);
-        GM_setValue(STAT_OWNED,  0);
-        GM_setValue(STAT_NODIG,  0);
-        GM_setValue(STAT_FAILED, 0);
-        GM_setValue(STAT_FREE,   0);
-        GM_deleteValue(DISCOG_KEY);
+        stSet(STAT_ADDED,  0);
+        stSet(STAT_OWNED,  0);
+        stSet(STAT_NODIG,  0);
+        stSet(STAT_FAILED, 0);
+        stSet(STAT_FREE,   0);
+        stDel(DISCOG_KEY);
     }
 
     function resetCartTracking() {
-        GM_deleteValue(CARTCOUNT_KEY);
-        GM_deleteValue(SUBTOTAL_KEY);
+        stDel(CARTCOUNT_KEY);
+        stDel(SUBTOTAL_KEY);
     }
 
     function buildSummary() {
@@ -533,7 +596,7 @@
     function reloadToRefreshCart(rowText) {
         var banner = document.getElementById('bc-bulk-banner');
         try {
-            GM_setValue(RELOAD_KEY, JSON.stringify({
+            stSet(RELOAD_KEY, JSON.stringify({
                 url:    normaliseUrl(location.href),
                 time:   Date.now(),
                 msg:    (banner ? banner.textContent : '') +
@@ -554,9 +617,9 @@
     // returns the saved state (so that the status line can be restored too),
     // or null when there is nothing current to restore.
     function takeReloadRestore() {
-        var raw = GM_getValue(RELOAD_KEY, '');
+        var raw = stGet(RELOAD_KEY, '');
         if (!raw) return null;
-        GM_deleteValue(RELOAD_KEY);
+        stDel(RELOAD_KEY);
 
         var saved = null;
         try { saved = JSON.parse(raw); } catch (_) {}
@@ -602,17 +665,7 @@
     }
 
     function clearQueueState() {
-        GM_deleteValue(QUEUE_KEY);
-        GM_deleteValue(ACTIVE_KEY);
-        GM_deleteValue(TOTAL_KEY);
-        GM_deleteValue(NEXT_KEY);
-        resetCartTracking();
-        GM_deleteValue(STAT_ADDED);
-        GM_deleteValue(STAT_OWNED);
-        GM_deleteValue(STAT_NODIG);
-        GM_deleteValue(STAT_FAILED);
-        GM_deleteValue(STAT_FREE);
-        GM_deleteValue(DISCOG_KEY);
+        RUN_KEYS.forEach(stDel);
     }
 
     function abortQueue() {
@@ -811,8 +864,8 @@
     // run show the warning without pausing. (Not used for a deliberate
     // single-release add: see processPage.)
     async function discographyCheck(offer) {
-        var first = GM_getValue(DISCOG_KEY, '') !== '1';
-        GM_setValue(DISCOG_KEY, '1');
+        var first = stGet(DISCOG_KEY, '') !== '1';
+        stSet(DISCOG_KEY, '1');
 
         var ui = ensureDiscogBox();
         ui.msg.textContent =
@@ -936,10 +989,10 @@
     }
 
     // Cached, de-duplicated access to the grid. The cache lives in script
-    // storage (shared across Bandcamp subdomains) for GRID_TTL_MS. A cached
-    // grid that does not contain mustContain (a normalised URL) is refetched,
-    // unless it was fetched within the last 15 seconds. Concurrent callers for
-    // the same grid share one request.
+    // storage (shared across Bandcamp subdomains and tabs) for GRID_TTL_MS. A
+    // cached grid that does not contain mustContain (a normalised URL) is
+    // refetched, unless it was fetched within the last 15 seconds. Concurrent
+    // callers for the same grid share one request.
     var gridPending = null;
 
     function loadGrid(musicUrl, mustContain, callback) {
@@ -1452,7 +1505,7 @@
         if (cd && typeof cd === 'object') {
             var items = Array.isArray(cd.items) ? cd.items : [];
             var itemCount = items.length;
-            var prevCount = parseInt(GM_getValue(CARTCOUNT_KEY, ''), 10);
+            var prevCount = parseInt(stGet(CARTCOUNT_KEY, ''), 10);
 
             if (itemCount === 0) {
                 return {
@@ -1466,7 +1519,7 @@
                     reason: 'the cart shrank from ' + prevCount + ' to ' + itemCount + ' item(s)',
                 };
             }
-            GM_setValue(CARTCOUNT_KEY, itemCount);
+            stSet(CARTCOUNT_KEY, itemCount);
             log('addToCart: full-cart reply; cart now holds ' + itemCount + ' item(s)');
 
             var present = items.some(function (it) {
@@ -1500,7 +1553,7 @@
             var contribution = parseFloat(reply.additional_contribution_total);
             if (isNaN(contribution) || contribution < 0) contribution = 0;
             var cartTotal = subtotal + contribution;
-            var prevSub   = parseFloat(GM_getValue(SUBTOTAL_KEY, ''));
+            var prevSub   = parseFloat(stGet(SUBTOTAL_KEY, ''));
 
             if (cartTotal <= 0) {
                 return {
@@ -1516,7 +1569,7 @@
                     reason: 'the cart total fell from ' + prevSub + ' to ' + cartTotal,
                 };
             }
-            GM_setValue(SUBTOTAL_KEY, cartTotal);
+            stSet(SUBTOTAL_KEY, cartTotal);
             log('addToCart: incremental reply; cart row id=' + reply.id +
                 ' sync_num=' + reply.sync_num + ' subtotal=' + subtotal +
                 ' additional_contribution_total=' + contribution +
@@ -1738,6 +1791,7 @@
         }
     }
 
+    // Uses no run state, so it may start before the tab object has arrived.
     injectEmptyCartButton();
 
     // ── Previous / next release buttons ──────────────────────────────────────────
@@ -2016,6 +2070,13 @@
         if (advance) setTimeout(advance, getDelay());
     }
 
+    // ── main ─────────────────────────────────────────────────────────────────────
+    //
+    // Everything that reads or writes the state of a run starts here, and is
+    // called only once the tab object is available (see "Start" at the end).
+
+    function main() {
+
     // ── Phase 1: /music page ─────────────────────────────────────────────────────
 
     if (path === '/music') {
@@ -2057,10 +2118,10 @@
                 if (!urls2.length) {
                     showBanner('⚠️ No releases found.', '#c0392b'); return;
                 }
-                GM_setValue(QUEUE_KEY,    JSON.stringify(urls2));
-                GM_setValue(ACTIVE_KEY,   '1');
-                GM_setValue(TOTAL_KEY,    urls2.length);
-                GM_setValue(NEXT_KEY,     urls2[0]);
+                stSet(QUEUE_KEY,    JSON.stringify(urls2));
+                stSet(ACTIVE_KEY,   '1');
+                stSet(TOTAL_KEY,    urls2.length);
+                stSet(NEXT_KEY,     urls2[0]);
                 resetCartTracking();
                 resetStats();
                 showBanner('▶ Queued ' + urls2.length + ' release(s). Starting…');
@@ -2081,17 +2142,17 @@
 
     // ── Phase 2a: queue mode ─────────────────────────────────────────────────────
 
-    if (GM_getValue(ACTIVE_KEY, '') === '1') {
+    if (stGet(ACTIVE_KEY, '') === '1') {
 
         var currentUrl   = normaliseUrl(location.href);
-        var expectedNext = GM_getValue(NEXT_KEY, '');
+        var expectedNext = stGet(NEXT_KEY, '');
 
         if (expectedNext && normaliseUrl(expectedNext) !== currentUrl) {
             var queue0;
-            try { queue0 = JSON.parse(GM_getValue(QUEUE_KEY, '[]')); }
+            try { queue0 = JSON.parse(stGet(QUEUE_KEY, '[]')); }
             catch (_) { queue0 = []; }
             var remaining0 = queue0.length;
-            var total0     = parseInt(GM_getValue(TOTAL_KEY, 0), 10) || remaining0;
+            var total0     = parseInt(stGet(TOTAL_KEY, 0), 10) || remaining0;
 
             log('Resume prompt: expected "' + expectedNext +
                 '" but landed on "' + currentUrl + '" — ' +
@@ -2111,12 +2172,12 @@
                 log('User chose to discard interrupted queue.');
             } else {
                 log('User chose to resume interrupted queue.');
-                GM_deleteValue(NEXT_KEY);
+                stDel(NEXT_KEY);
                 runQueueMode();
                 return;
             }
         } else {
-            GM_deleteValue(NEXT_KEY);
+            stDel(NEXT_KEY);
             runQueueMode();
             return;
         }
@@ -2124,14 +2185,14 @@
 
     function runQueueMode() {
         var queue;
-        try { queue = JSON.parse(GM_getValue(QUEUE_KEY, '[]')); } catch (_) { queue = []; }
+        try { queue = JSON.parse(stGet(QUEUE_KEY, '[]')); } catch (_) { queue = []; }
 
         if (queue.length && queue[0] === normaliseUrl(location.href)) queue.shift();
-        GM_setValue(QUEUE_KEY, JSON.stringify(queue));
+        stSet(QUEUE_KEY, JSON.stringify(queue));
 
         showAbortButton();
 
-        var queueTotal = parseInt(GM_getValue(TOTAL_KEY, 0), 10) || queue.length + 1;
+        var queueTotal = parseInt(stGet(TOTAL_KEY, 0), 10) || queue.length + 1;
         var queueIdx   = queueTotal - queue.length;
 
         function advanceQueue() {
@@ -2148,7 +2209,7 @@
                 return;
             }
             showBanner('➡ Next release… (' + queue.length + ' remaining)');
-            GM_setValue(NEXT_KEY, queue[0]);
+            stSet(NEXT_KEY, queue[0]);
             setTimeout(function () {
                 if (aborted) { hideAbortButton(); return; }
                 location.href = queue[0];
@@ -2416,9 +2477,9 @@
             }
             var runTotal = queueRest.length + 1;
 
-            GM_setValue(QUEUE_KEY,  JSON.stringify(queueRest));
-            GM_setValue(ACTIVE_KEY, '1');
-            GM_setValue(TOTAL_KEY,  runTotal);
+            stSet(QUEUE_KEY,  JSON.stringify(queueRest));
+            stSet(ACTIVE_KEY, '1');
+            stSet(TOTAL_KEY,  runTotal);
             resetCartTracking();
             resetStats();
 
@@ -2439,7 +2500,7 @@
             function advanceFromHere() {
                 if (aborted) { hideAbortButton(); return; }
                 var q;
-                try { q = JSON.parse(GM_getValue(QUEUE_KEY, '[]')); }
+                try { q = JSON.parse(stGet(QUEUE_KEY, '[]')); }
                 catch (_) { q = []; }
                 if (!q.length) {
                     var summary = buildSummary();
@@ -2459,7 +2520,7 @@
                     return;
                 }
                 showBanner('➡ Next release… (' + q.length + ' remaining)');
-                GM_setValue(NEXT_KEY, q[0]);
+                stSet(NEXT_KEY, q[0]);
                 setTimeout(function () {
                     if (aborted) { hideAbortButton(); return; }
                     location.href = q[0];
@@ -2508,5 +2569,33 @@
     }).catch(function () {
         // No buyItem — not a purchasable page.
     });
+
+    }   // end of main
+
+    // ── Start ────────────────────────────────────────────────────────────────────
+    //
+    // With per-tab state the tab object arrives asynchronously, so main() waits
+    // for it. If it has not arrived after TAB_WAIT_MS the script starts with an
+    // empty state (a run in progress would then not be recognised on this page).
+    // Without GM_getTab, main() starts at once and uses the shared storage.
+
+    if (!TAB_SCOPED) {
+        log('GM_getTab is not available: the state of a run is shared by all tabs.');
+        main();
+    } else {
+        var begun = false;
+        var begin = function (saved, why) {
+            if (begun) return;
+            begun = true;
+            tabState = (saved && typeof saved === 'object') ? saved : {};
+            log('Per-tab state ' + why + '; keys: ' + Object.keys(tabState).join(', '));
+            // Older versions kept the state of a run in shared storage. It is
+            // no longer read; remove what they left behind.
+            RUN_KEYS.forEach(function (k) { GM_deleteValue(k); });
+            main();
+        };
+        GM_getTab(function (t) { begin(t, 'loaded'); });
+        setTimeout(function () { begin(null, 'not received within ' + TAB_WAIT_MS + ' ms (starting empty)'); }, TAB_WAIT_MS);
+    }
 
 })();
