@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      7.50
+// @version      7.51
 // @description  Queues every digital release on a Bandcamp /music page and POSTs
 //               each directly to the Bandcamp cart API — no modal interaction
 //               except for NYP releases, where the modal is opened briefly to
@@ -61,13 +61,16 @@
 //               v7.48: free e-mail downloads are skipped and counted separately.
 //               v7.49: fixed a false cart-wipe detection (incremental req=add
 //               replies are now recognised).
-//               v7.50: EXPERIMENT — the Empty cart button first tries to empty
-//               the cart with a single request: the same priced req=add for a
-//               free e-mail-download track that was observed to be followed by
-//               the cart being replaced with an empty one. The cart is read
-//               (req=cart) before and after, and everything is logged. If the
-//               cart is not empty afterwards, the button falls back to removing
-//               items one by one. Set EMPTY_CART_TRICK = false to disable.
+//               v7.50: experiment (single-request empty) — abandoned.
+//               v7.51: the Empty cart button now removes items with Bandcamp's
+//               own request, req=del (id = cart row id, sync_num, client_id
+//               blank). Row IDs come from the side-cart DOM; the first request
+//               sends a stale sync_num, to which the server replies with the
+//               full cart and the true sync_num, and every later reply updates
+//               the item list and sync_num. req=cart is NEVER sent: it was
+//               found to empty the cart as a side effect. The req=cart-based
+//               reader, the free-track trick and the broken req=remove loop
+//               were removed.
 // @author       You
 // @match        *://*.bandcamp.com/music
 // @match        *://*.bandcamp.com/album/*
@@ -103,13 +106,8 @@
 
     const AMBER = '#d68910';
 
-    // Experimental fast "Empty cart": post a priced req=add for an item that is
-    // not sold through the cart. Observed (once) to be followed by the server
-    // returning a blank cart. The item below is "My Name in Ruins (live)" by
-    // The Declining Winter — a free e-mail-download track. Set to false to use
-    // item-by-item removal only.
-    const EMPTY_CART_TRICK = true;
-    const WIPE_ITEM = { type: 't', id: '956092344', price: '1.50' };
+    // Pause between req=del requests when emptying the cart.
+    const DEL_PAUSE_MS = 200;
 
     const path = location.pathname.replace(/\/$/, '');
     const isAlbumOrTrack = /^\/(album|track)\//.test(path);
@@ -125,7 +123,7 @@
 
     // ── Logging ──────────────────────────────────────────────────────────────────
 
-    function log(msg) { console.log('[BC-Cart v7.50] ' + msg); }
+    function log(msg) { console.log('[BC-Cart v7.51] ' + msg); }
     function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
 
     // ── Stat helpers ─────────────────────────────────────────────────────────────
@@ -625,6 +623,14 @@
     }
 
     // ── Cart API ─────────────────────────────────────────────────────────────────
+    //
+    // Known verbs (all POSTed to /cart/cb):
+    //   req=add  — add an item (see addToCart)
+    //   req=del  — remove an item (see emptyCartViaDel)
+    //
+    // NEVER send req=cart. It was observed to empty the cart as a side effect
+    // (the reply is a blank cart_data with no state, sync_num or items). The
+    // cause is not understood, and Bandcamp's own client does not use it.
 
     function cartRequest(params) {
         return new Promise(function (resolve) {
@@ -779,66 +785,87 @@
 
     // ── Empty-cart helpers ───────────────────────────────────────────────────────
 
-    // Reads the current cart. Resolves { ok, ids } — ok is false if the request
-    // failed or the reply could not be parsed, so "failed to read" can be told
-    // apart from "cart is empty".
-    function readCart() {
-        return new Promise(function (resolve) {
-            cartRequest(['req=cart']).then(function (result) {
-                if (!result.ok || !result.parsed) {
-                    log('readCart: bad response');
-                    resolve({ ok: false, ids: [] });
-                    return;
-                }
-                var items = [];
-                try { items = result.parsed.cart_data.items || []; } catch (_) {}
-                var ids = items.map(function (it) {
-                    return it.cart_item_id || it.id || null;
-                }).filter(Boolean);
-                log('readCart: found ' + ids.length + ' item(s)');
-                resolve({ ok: true, ids: ids });
-            });
-        });
-    }
+    // Empties the cart with Bandcamp's own request:
+    //
+    //   req=del & id=<cart row id> & client_id= & sync_num=<n> & req_id=<random>
+    //
+    //   - id is the cart row id, which is the numeric suffix of the side-cart
+    //     element id "sidecart_item_<id>" (and equals cart_data.items[].id).
+    //   - client_id is sent blank, as Bandcamp's own client does when logged in.
+    //   - sync_num: the first request sends 1 (stale). The server answers with
+    //     a full-cart reply ("resync":true, cart_data{sync_num,items[…]}), which
+    //     gives the true sync_num and the authoritative list of remaining items.
+    //     A normal reply is incremental (sync_num, subtotal; no cart_data).
+    //
+    // After every reply the item list and sync_num are updated. Each id is
+    // tried at most twice; any failure stops the loop and is reported.
+    //
+    // onProgress(removedSoFar, total) is called before each request.
+    // Resolves { ok, removed, total, reason }.
+    async function emptyCartViaDel(onProgress) {
+        var rows = Array.from(document.querySelectorAll('div[id^="sidecart_item_"]'));
+        var ids = rows.map(function (r) {
+            return r.id.replace('sidecart_item_', '');
+        }).filter(function (id) { return /^\d+$/.test(id); });
 
-    function removeCartItem(cartItemId) {
-        return cartRequest([
-            'req=remove',
-            'cart_item_id=' + encodeURIComponent(cartItemId),
-        ]);
-    }
+        var total   = ids.length;
+        var removed = 0;
+        var syncNum = 1;
+        var attempts = {};
+        log('Empty cart: ' + total + ' item(s) in the side cart: ' + ids.join(', '));
 
-    // EXPERIMENT: post a priced req=add for WIPE_ITEM (a free e-mail-download
-    // track) — the same request that was observed to be followed by the cart
-    // being replaced with an empty one — then re-read the cart to see what
-    // actually happened. Everything is logged.
-    async function emptyCartViaTrick() {
-        var before = await readCart();
-        log('Empty cart trick: BEFORE — read ok=' + before.ok +
-            ', ' + before.ids.length + ' item(s)');
-        if (!before.ok) return { skipped: true, before: before };
+        while (ids.length) {
+            var id = ids[0];
+            attempts[id] = (attempts[id] || 0) + 1;
+            if (attempts[id] > 2) {
+                return { ok: false, removed: removed, total: total,
+                         reason: 'item ' + id + ' would not be removed' };
+            }
 
-        var result = await cartRequest([
-            'req=add',
-            'req_id='     + encodeURIComponent(randomId()),
-            'sync_num=1',
-            'local_id='   + encodeURIComponent(randomId()),
-            'item_type='  + encodeURIComponent(WIPE_ITEM.type),
-            'item_id='    + encodeURIComponent(WIPE_ITEM.id),
-            'unit_price=' + encodeURIComponent(WIPE_ITEM.price),
-            'quantity=1',
-        ]);
-        var replyText = '';
-        try { replyText = JSON.stringify(result.parsed).substring(0, 2000); } catch (_) {}
-        log('Empty cart trick: reply — http ok=' + result.ok + ' status=' + result.status +
-            ' body=' + replyText);
+            if (onProgress) onProgress(removed, total);
 
-        await wait(500);
-        var after = await readCart();
-        log('Empty cart trick: AFTER — read ok=' + after.ok +
-            ', ' + after.ids.length + ' item(s)');
+            var r = await cartRequest([
+                'req=del',
+                'id='       + encodeURIComponent(id),
+                'client_id=',
+                'sync_num=' + encodeURIComponent(syncNum),
+                'req_id='   + Math.random(),
+            ]);
+            var p = r.parsed;
 
-        return { skipped: false, before: before, after: after, result: result };
+            if (!r.ok || !p || p.req !== 'del') {
+                return { ok: false, removed: removed, total: total,
+                         reason: 'the server rejected the request for item ' + id +
+                                 ' (HTTP ' + r.status + ')' };
+            }
+
+            if (p.cart_data && typeof p.cart_data === 'object') {
+                // Full-cart reply: the authoritative list of what remains.
+                var cd = p.cart_data;
+                var remaining = Array.isArray(cd.items)
+                    ? cd.items.map(function (it) { return String(it.id); })
+                    : [];
+                if (cd.sync_num != null) syncNum = cd.sync_num;
+                if (remaining.indexOf(String(id)) < 0) removed++;
+                log('Empty cart: full-cart reply; ' + remaining.length +
+                    ' item(s) remain; sync_num=' + syncNum);
+                ids = remaining;
+            } else if (p.sync_num != null) {
+                // Incremental reply: the item is gone; carry sync_num forward.
+                syncNum = p.sync_num;
+                removed++;
+                ids.shift();
+                log('Empty cart: incremental reply; sync_num=' + syncNum +
+                    ' subtotal=' + p.subtotal);
+            } else {
+                return { ok: false, removed: removed, total: total,
+                         reason: 'unrecognised reply to the request for item ' + id };
+            }
+
+            if (ids.length) await wait(DEL_PAUSE_MS);
+        }
+
+        return { ok: true, removed: removed, total: total, reason: '' };
     }
 
     // Inject the "Empty cart" link into #sidecartFooter.
@@ -909,73 +936,36 @@
                 visObs.observe(contents, { childList: true, subtree: false });
             }
 
+            var busy = false;
+
             btn.addEventListener('click', async function (e) {
                 e.preventDefault();
+                if (busy) return;
+                busy = true;
 
                 btn.style.pointerEvents = 'none';
                 btn.style.opacity       = '0.5';
+                btn.textContent         = 'Emptying…';
 
-                var ids = null;   // set when the item list is already known
+                var res = await emptyCartViaDel(function (done, total) {
+                    btn.textContent = 'Removing ' + (done + 1) + ' / ' + total + '…';
+                });
 
-                // ── Experimental single-request empty ──
-                if (EMPTY_CART_TRICK) {
-                    btn.textContent = 'Emptying…';
-                    var t = await emptyCartViaTrick();
-
-                    if (!t.skipped) {
-                        var nBefore = t.before.ids.length;
-
-                        if (nBefore === 0) {
-                            log('Empty cart trick: cart was already empty — nothing to do.');
-                            location.reload();
-                            return;
-                        }
-
-                        if (t.after.ok && t.after.ids.length === 0) {
-                            log('Empty cart trick: RESULT — WORKED (' + nBefore + ' → 0).');
-                            showBanner('✅ Emptied via single request (' + nBefore +
-                                       ' → 0). Reloading…', '#27ae60');
-                            btn.textContent = 'Emptied';
-                            await wait(3000);
-                            location.reload();
-                            return;
-                        }
-
-                        var nAfter = t.after.ok ? t.after.ids.length : '?';
-                        log('Empty cart trick: RESULT — DID NOT EMPTY THE CART (' +
-                            nBefore + ' → ' + nAfter + '). Falling back to item-by-item removal.');
-                        showBanner('⚠️ Single-request empty did not work (' + nBefore +
-                                   ' → ' + nAfter + '). Removing items one by one…', AMBER);
-                        if (t.after.ok) ids = t.after.ids;
-                    } else {
-                        log('Empty cart trick: skipped — could not read the cart first. ' +
-                            'Falling back to item-by-item removal.');
-                    }
-                }
-
-                // ── Item-by-item removal ──
-                if (ids === null) {
-                    btn.textContent = 'Fetching…';
-                    log('Empty cart: fetching item IDs…');
-                    var c = await readCart();
-                    ids = c.ids;
-                }
-
-                if (!ids.length) {
-                    log('Empty cart: cart already empty.');
+                if (res.ok) {
+                    log('Empty cart: done — removed ' + res.removed + ' item(s). Reloading page.');
                     location.reload();
                     return;
                 }
 
-                log('Empty cart: removing ' + ids.length + ' item(s)…');
-                for (var i = 0; i < ids.length; i++) {
-                    btn.textContent = 'Removing ' + (i + 1) + ' / ' + ids.length + '…';
-                    await removeCartItem(ids[i]);
-                    if (i < ids.length - 1) await wait(300);
-                }
-
-                log('Empty cart: done — reloading page.');
-                location.reload();
+                log('Empty cart: STOPPED — ' + res.reason +
+                    ' (removed ' + res.removed + ' of ' + res.total + ').');
+                showBanner('⚠️ Empty cart stopped after ' + res.removed + ' of ' +
+                           res.total + ': ' + res.reason +
+                           '. Reload the page to see what remains.', AMBER);
+                btn.textContent         = 'Empty cart';
+                btn.style.pointerEvents = '';
+                btn.style.opacity       = '';
+                busy = false;
             });
         }
 
