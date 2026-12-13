@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      7.26
+// @version      7.27
 // @description  Queues every digital release on a Bandcamp /music page and POSTs
 //               each directly to the Bandcamp cart API — no modal interaction
 //               except for NYP releases, where the modal is opened briefly to
@@ -14,11 +14,13 @@
 //                    format words (e.g. "84 kr" but not "16-bit FLAC")
 //                 4. cart_data.items[n].currency from the req=add response
 //                 5. ISO_SYMBOLS fallback map
-//               An Abort button is shown during queue processing, allowing
-//               the user to halt at any point without navigating further.
+//               An Abort button is shown during queue processing.
+//               On individual album/track pages a button fetches the correct
+//               /music grid — using the label's Bandcamp host when a
+//               "More from <Label>" (.back-to-label-link) anchor is present,
+//               otherwise the artist's own host — then queues the current
+//               release plus all following ones.
 //               Already-owned releases are detected and skipped.
-//               On individual album/track pages a button fetches /music,
-//               finds the current release, and queues it plus all following.
 // @author       You
 // @match        *://*.bandcamp.com/music
 // @match        *://*.bandcamp.com/album/*
@@ -43,11 +45,9 @@
     const path = location.pathname.replace(/\/$/, '');
     const isAlbumOrTrack = /^\/(album|track)\//.test(path);
 
-    // Set to true when the user clicks Abort. Checked before every cart POST
-    // and before every navigation step.
     var aborted = false;
 
-    function log(msg) { console.log('[BC-Cart v7.26] ' + msg); }
+    function log(msg) { console.log('[BC-Cart v7.27] ' + msg); }
     function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
 
     function waitForElement(selector, timeoutMs) {
@@ -75,18 +75,18 @@
             el = document.createElement('div');
             el.id = 'bc-bulk-banner';
             Object.assign(el.style, {
-                position:   'fixed',
-                bottom:     '16px',
-                right:      '16px',
-                zIndex:     '999999',
-                color:      '#fff',
-                fontFamily: 'sans-serif',
-                fontSize:   '13px',
-                padding:    '10px 16px',
+                position:     'fixed',
+                bottom:       '16px',
+                right:        '16px',
+                zIndex:       '999999',
+                color:        '#fff',
+                fontFamily:   'sans-serif',
+                fontSize:     '13px',
+                padding:      '10px 16px',
                 borderRadius: '6px',
-                maxWidth:   '360px',
-                lineHeight: '1.45',
-                boxShadow:  '0 2px 10px rgba(0,0,0,0.4)',
+                maxWidth:     '360px',
+                lineHeight:   '1.45',
+                boxShadow:    '0 2px 10px rgba(0,0,0,0.4)',
             });
             document.body.appendChild(el);
         }
@@ -96,9 +96,6 @@
     }
 
     // ── Abort button ─────────────────────────────────────────────────────────────
-    //
-    // Rendered as a fixed button immediately above the status banner so it is
-    // always reachable during a run. Shown only while queue mode is active.
 
     function showAbortButton() {
         if (document.getElementById('bc-bulk-abort')) return;
@@ -107,7 +104,7 @@
         btn.textContent = '⛔ Abort';
         Object.assign(btn.style, {
             position:     'fixed',
-            bottom:       '68px',   // sits just above the banner (banner ≈ 44px tall)
+            bottom:       '68px',
             right:        '16px',
             zIndex:       '999999',
             background:   '#c0392b',
@@ -179,7 +176,31 @@
         return 'a';
     }
 
-    // ISO 4217 → display symbol map.
+    // ── Music-page URL resolver ──────────────────────────────────────────────────
+    //
+    // On a label release, Bandcamp renders a "More from <Label>" link in the
+    // top-left of the album page with the class .back-to-label-link.
+    // Its href points to the label's Bandcamp root (e.g.
+    // "https://jawbreakerrecords.bandcamp.com/?from=btl").
+    // When this link is present we use its origin + "/music" as the grid URL,
+    // so the queue reflects the label's full catalogue rather than the artist's.
+    // If the link is absent we fall back to location.origin + "/music".
+
+    function getMusicPageUrl() {
+        var labelLink = document.querySelector('.back-to-label-link');
+        if (labelLink && labelLink.href) {
+            try {
+                var labelOrigin = new URL(labelLink.href).origin;
+                log('getMusicPageUrl: label link found → ' + labelOrigin + '/music');
+                return labelOrigin + '/music';
+            } catch (_) {}
+        }
+        log('getMusicPageUrl: no label link — using ' + location.origin + '/music');
+        return location.origin + '/music';
+    }
+
+    // ── ISO 4217 / audio-format helpers ─────────────────────────────────────────
+
     var ISO_SYMBOLS = {
         USD: '$',    EUR: '€',    GBP: '£',   CAD: 'CA$', AUD: 'A$',
         JPY: '¥',   CHF: 'CHF ', SEK: 'kr',  NOK: 'kr',  DKK: 'kr',
@@ -187,14 +208,11 @@
         HUF: 'Ft',  HKD: 'HK$', SGD: 'S$',  TWD: 'NT$', ZAR: 'R',
     };
 
-    // Audio format words that must never be mistaken for currency symbols.
     var AUDIO_FORMAT_WORDS = {
         FLAC: true, MP3: true, WAV: true, AAC: true,
         OGG:  true, ALAC: true, AIFF: true, OPUS: true,
     };
 
-    // Return the display symbol for an ISO code, with a trailing space for
-    // word-like symbols (e.g. "kr ") so they never run into the number.
     function symbolFromIso(iso) {
         if (!iso) return '';
         var s = ISO_SYMBOLS[iso];
@@ -403,8 +421,6 @@
             return { ok: false, parsed: result.parsed };
         }
 
-        // Read currency ISO from cart_data.items if present — fallback source
-        // for the display symbol when DOM extraction found nothing.
         var cartCurrency = '';
         try {
             var items = result.parsed.cart_data.items;
@@ -447,7 +463,6 @@
         }
         await wait(300);
 
-        // Abort check — user may have clicked Abort during the wait above.
         if (aborted) { hideAbortButton(); return; }
 
         log('Step 2: checking for Digital buy item…');
@@ -461,7 +476,6 @@
             return;
         }
 
-        // Already owned?
         var alreadyOwned =
             !!digitalItem.querySelector('.own-item-icon') ||
             /you own this/i.test(digitalItem.textContent);
@@ -474,7 +488,6 @@
             return;
         }
 
-        // Step 2c: currency symbol from DOM.
         var domSymbol = readDomPriceSymbol(digitalItem);
         log('Step 2c: DOM price symbol = "' + domSymbol + '"');
 
@@ -492,7 +505,6 @@
 
         var displayCurrency = domSymbol || symbolFromIso(tb.currency);
 
-        // Step 4: NYP — read library minimum from modal.
         if (tb.needsModal) {
             log('Step 4: NYP release — reading library minimum from modal…');
             var modalResult = await readModalMinPrice(digitalItem);
@@ -507,7 +519,6 @@
             log('Step 4: modal minimum = ' + tb.minPrice + ' ' + displayCurrency);
         }
 
-        // Abort check — user may have clicked Abort during modal interaction.
         if (aborted) { hideAbortButton(); return; }
 
         log('Step 5: submitting to cart at ' + tb.minPrice.toFixed(2) + '…');
@@ -532,7 +543,6 @@
             showBanner('⚠️ Failed for "' + tb.title + '": ' + errMsg, '#e67e22');
         }
 
-        // Abort check — user may have clicked Abort while the API call was in flight.
         if (aborted) { hideAbortButton(); return; }
 
         if (advance) setTimeout(advance, ADVANCE_DELAY);
@@ -579,7 +589,6 @@
         if (queue.length && queue[0] === normaliseUrl(location.href)) queue.shift();
         GM_setValue(QUEUE_KEY, JSON.stringify(queue));
 
-        // Show the Abort button as soon as queue mode is confirmed.
         showAbortButton();
 
         function advanceQueue() {
@@ -602,7 +611,7 @@
         return;
     }
 
-    // ── Phase 2b: from-here mode — inject "Add This + All Following" button ──────
+    // ── Phase 2b: from-here mode ─────────────────────────────────────────────────
 
     waitForElement('li.buyItem').then(function () {
         var btn = makeButton('🛒 Add This + All Following Releases to Cart');
@@ -621,7 +630,9 @@
             btn.style.opacity = '0.6';
             btn.textContent   = '⏳ Fetching discography…';
 
-            var musicUrl = location.origin + '/music';
+            // Use the label's /music page if a "More from <Label>" link is
+            // present, otherwise use the artist's own /music page.
+            var musicUrl = getMusicPageUrl();
             log('Phase 2b: fetching ' + musicUrl);
 
             GM_xmlhttpRequest({
@@ -629,8 +640,8 @@
                 url:    musicUrl,
                 onload: function (resp) {
                     if (resp.status < 200 || resp.status >= 300) {
-                        showBanner('⚠️ Could not fetch /music (HTTP ' +
-                                   resp.status + ').', '#c0392b');
+                        showBanner('⚠️ Could not fetch ' + musicUrl +
+                                   ' (HTTP ' + resp.status + ').', '#c0392b');
                         btn.disabled      = false;
                         btn.style.opacity = '1';
                         btn.textContent   = '🛒 Add This + All Following Releases to Cart';
@@ -643,17 +654,20 @@
                         doc.querySelectorAll('#music-grid li[data-item-id] a[href]'));
 
                     if (!anchors.length) {
-                        showBanner('⚠️ No releases found in discography.', '#c0392b');
+                        showBanner('⚠️ No releases found at ' + musicUrl, '#c0392b');
                         btn.disabled      = false;
                         btn.style.opacity = '1';
                         btn.textContent   = '🛒 Add This + All Following Releases to Cart';
                         return;
                     }
 
+                    // Resolve all grid hrefs against the music page's origin
+                    // (which may differ from location.origin on label pages).
+                    var gridOrigin = new URL(musicUrl).origin;
                     var seen = {}, allUrls = [];
                     anchors.forEach(function (a) {
                         var url = normaliseUrl(
-                            new URL(a.getAttribute('href'), location.origin).href);
+                            new URL(a.getAttribute('href'), gridOrigin).href);
                         if (!seen[url]) { seen[url] = true; allUrls.push(url); }
                     });
 
@@ -661,7 +675,10 @@
                     var idx = allUrls.indexOf(currentUrl);
                     log('Phase 2b: currentUrl=' + currentUrl +
                         ' idx=' + idx + ' total=' + allUrls.length);
-                    if (idx < 0) { log('Phase 2b: not found in grid — starting from top'); idx = 0; }
+                    if (idx < 0) {
+                        log('Phase 2b: not found in grid — starting from top');
+                        idx = 0;
+                    }
 
                     var queueRest = allUrls.slice(idx + 1);
 
@@ -672,7 +689,6 @@
                     showBanner('▶ Processing this release + ' +
                                queueRest.length + ' following…');
 
-                    // Show Abort button now that queue mode is active.
                     showAbortButton();
 
                     function advanceFromHere() {
