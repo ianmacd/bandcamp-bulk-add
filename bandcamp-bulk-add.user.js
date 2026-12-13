@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      7.1
+// @version      7.2
 // @description  Queues every digital release on a Bandcamp /music page and POSTs
 //               each directly to the Bandcamp cart API — no modal interaction.
 // @author       You
@@ -26,7 +26,7 @@
 
     const path = location.pathname.replace(/\/$/, '');
 
-    function log(msg) { console.log('[BC-Cart v7.1] ' + msg); }
+    function log(msg) { console.log('[BC-Cart v7.2] ' + msg); }
     function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
 
     function waitForElement(selector, timeoutMs) {
@@ -62,13 +62,11 @@
         log(msg);
     }
 
-    // Generate a random ID string matching the format Bandcamp uses
     function randomId() {
         return Math.random().toString(36).substring(2, 10) +
                Math.random().toString(36).substring(2, 10);
     }
 
-    // Map full item type words to the single-letter codes Bandcamp's API expects
     function itemTypeCode(itemType) {
         if (!itemType) return 'a';
         var t = itemType.toLowerCase();
@@ -78,7 +76,6 @@
         return 'a';
     }
 
-    // Extract item data from data-tralbum.
     function getTralbumData() {
         try {
             var el = document.querySelector('script[data-tralbum]');
@@ -107,10 +104,6 @@
         }
     }
 
-    // POST to Bandcamp's real internal cart endpoint /cart/cb.
-    // Endpoint and parameters reverse-engineered from Bandcamp's site JS.
-    // req=add, item_type uses single-letter codes: a=album, t=track, p=package.
-    // No crumb needed — session cookie authenticates the request.
     function addToCart(tb) {
         return new Promise(function (resolve) {
             var params = [
@@ -132,19 +125,22 @@
                 method: 'POST',
                 url:    location.origin + '/cart/cb',
                 headers: {
-                    'Content-Type':      'application/x-www-form-urlencoded',
-                    'X-Requested-With':  'XMLHttpRequest',
-                    'Accept':            'application/json, text/javascript, */*; q=0.01',
-                    'Referer':           location.href,
+                    'Content-Type':     'application/x-www-form-urlencoded',
+                    'X-Requested-With': 'XMLHttpRequest',
+                    'Accept':           'application/json, text/javascript, */*; q=0.01',
+                    'Referer':          location.href,
                 },
                 data: body,
                 onload: function (resp) {
                     log('Cart API response ' + resp.status + ': ' + resp.responseText.substring(0, 300));
-                    var ok = resp.status >= 200 && resp.status < 300;
-                    // Try to parse — Bandcamp returns quasi-JSON even on errors
                     var parsed = null;
                     try { parsed = JSON.parse(resp.responseText); } catch (_) {}
-                    resolve({ ok: ok, status: resp.status, parsed: parsed, raw: resp.responseText });
+                    resolve({
+                        ok:     resp.status >= 200 && resp.status < 300,
+                        status: resp.status,
+                        parsed: parsed,
+                        raw:    resp.responseText
+                    });
                 },
                 onerror: function (err) {
                     log('Cart API network error: ' + JSON.stringify(err));
@@ -154,7 +150,7 @@
         });
     }
 
-    // ── Phase 1: /music page ──────────────────────────────────────────────────────
+    // ── Phase 1: /music page ─────────────────────────────────────────────────────
 
     if (path === '/music') {
         waitForElement('#music-grid').then(function (grid) {
@@ -189,7 +185,7 @@
         return;
     }
 
-    // ── Phase 2: individual release page ─────────────────────────────────────────
+    // ── Phase 2: individual release page ────────────────────────────────────────
 
     if (GM_getValue(ACTIVE_KEY, '') !== '1') return;
 
@@ -237,22 +233,26 @@
         showBanner('🛒 Adding "' + tb.title + '" (£' + tb.minPrice.toFixed(2) + ') to cart…');
 
         var result = await addToCart(tb);
-        log('Step 4 raw: ' + result.raw.substring(0, 300));
 
-        // Bandcamp returns { ok: true, ... } on success
-        var succeeded = result.ok && result.parsed && result.parsed.ok === true;
+        // ── SUCCESS CHECK ───────────────────────────────────────────────────────
+        // Bandcamp returns HTTP 200 with a cart_data key on success.             // ← FIX
+        // There is no "ok: true" in the response — that was the wrong check.    // ← FIX
+        // A genuine failure returns HTTP 4xx/5xx or an "errors" array.           // ← FIX
+        var succeeded = result.ok &&
+                        result.parsed !== null &&
+                        result.parsed.cart_data !== undefined;
+
         if (succeeded) {
-            showBanner('✅ Added "' + tb.title + '" to cart! (' + queue.length + ' left)', '#27ae60');
+            var itemCount = 0;
+            try { itemCount = result.parsed.cart_data.items.length; } catch (_) {}
+            showBanner('✅ Added "' + tb.title + '" to cart! (' + queue.length + ' left, cart now has ' + itemCount + ' item(s))', '#27ae60');
         } else {
             var errMsg = '';
-            if (result.parsed) {
-                // Pull out the first error reason if present
+            if (result.parsed && result.parsed.errors) {
                 try { errMsg = result.parsed.errors[0].reason; } catch (_) {}
-                if (!errMsg) errMsg = JSON.stringify(result.parsed).substring(0, 120);
-            } else {
-                errMsg = result.raw.substring(0, 120);
             }
-            log('Step 4 FAILED: status=' + result.status + ' err=' + errMsg);
+            if (!errMsg) errMsg = 'HTTP ' + result.status;
+            log('Step 4 FAILED: ' + errMsg);
             showBanner('⚠️ Failed for "' + tb.title + '": ' + errMsg, '#e67e22');
         }
 
