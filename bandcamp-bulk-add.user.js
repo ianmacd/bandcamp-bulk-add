@@ -1,9 +1,10 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      5.9
+// @version      6.0
 // @description  Queues every digital release on a Bandcamp /music page and adds
 //               each to the cart at the correct minimum price.
+//               Requires AdGuard Popup Blocker to be disabled for bandcamp.com.
 // @author       You
 // @match        *://*.bandcamp.com/music
 // @match        *://*.bandcamp.com/album/*
@@ -24,7 +25,7 @@
 
     const path = location.pathname.replace(/\/$/, '');
 
-    function log(msg) { console.log('[BC-Cart v5.9] ' + msg); }
+    function log(msg) { console.log('[BC-Cart v6.0] ' + msg); }
     function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
 
     function waitForElement(selector, timeoutMs) {
@@ -37,33 +38,9 @@
                 if (el) { obs.disconnect(); resolve(el); }
             });
             obs.observe(document.body, { childList: true, subtree: true });
-            setTimeout(function () { obs.disconnect(); reject(new Error('Timeout: ' + selector)); }, timeoutMs);
-        });
-    }
-
-    function waitForCheckoutVisible(timeoutMs) {
-        timeoutMs = timeoutMs || 8000;
-        return new Promise(function (resolve, reject) {
-            var c = document.querySelector('#downloadButtons_download');
-            if (!c) { reject(new Error('No #downloadButtons_download')); return; }
-            log('Step 8: container display="' + c.style.display + '"');
-            if (c.style.display !== 'none') { log('Step 8: already visible.'); resolve(c); return; }
-            var obs = new MutationObserver(function () {
-                var c = document.querySelector('#downloadButtons_download');
-                if (!c) { obs.disconnect(); reject(new Error('Container left DOM')); return; }
-                log('Step 8: mutation — display="' + c.style.display + '"');
-                if (c.style.display !== 'none') {
-                    log('Step 8: now visible!');
-                    obs.disconnect(); resolve(c);
-                }
-            });
-            obs.observe(c, { attributes: true, attributeFilter: ['style'] });
             setTimeout(function () {
                 obs.disconnect();
-                var c = document.querySelector('#downloadButtons_download');
-                log('Step 8 TIMEOUT. display="' + (c ? c.style.display : 'GONE') + '"');
-                if (c) log('container innerHTML: ' + c.innerHTML);
-                reject(new Error('Timeout'));
+                reject(new Error('Timeout: ' + selector));
             }, timeoutMs);
         });
     }
@@ -91,92 +68,98 @@
         if (document.getElementById('bc-cart-helper')) return;
         var script = document.createElement('script');
         script.id = 'bc-cart-helper';
+        // KEY INSIGHT v6.0:                                                      // ← KEY
+        // #downloadButtons_download has NO data-bind for visible/display.        // ← KEY
+        // Its display is set by direct JS style manipulation inside              // ← KEY
+        // validate_display_price(). We must NOT call blur() — it closes the      // ← KEY
+        // modal. Instead: set price, call validate_display_price(), then         // ← KEY
+        // directly force the container display ourselves and report the          // ← KEY
+        // checkout button's innerHTML so the userscript can click it.            // ← KEY
         script.textContent = [
             '(function() {',
-            '',
-            '  // Price-setting handler (same as v5.8)',
             '  window.addEventListener("bc-cart-set-price", function(e) {',
             '    var price = parseFloat(e.detail.price);',
-            '    var result = { ok: false, method: "none", userPriceWritten: false, detail: "" };',
+            '    var result = { ok: false, detail: "", checkoutBtnFound: false, freeBtnFound: false };',
             '    try {',
             '      var input = document.querySelector("#userPrice");',
-            '      if (!input) {',
-            '        window.dispatchEvent(new CustomEvent("bc-cart-price-result", { detail: { ok: false, error: "no #userPrice" } }));',
-            '        return;',
-            '      }',
+            '      if (!input) { result.detail = "no #userPrice"; window.dispatchEvent(new CustomEvent("bc-cart-price-result", { detail: result })); return; }',
+            '',
+            '      // 1. Set DOM value',
             '      input.value = price.toFixed(2);',
-            '      input.dispatchEvent(new InputEvent("input", { bubbles: true, cancelable: true, inputType: "insertText", data: price.toFixed(2) }));',
+            '      result.detail += "DOM=" + input.value + "; ";',
+            '',
+            '      // 2. Write userPrice observable',
             '      if (window.ko) {',
             '        var node = input;',
-            '        var validated = false;',
-            '        while (node && !validated) {',
+            '        while (node) {',
             '          try {',
             '            var ctx = window.ko.contextFor(node);',
             '            if (ctx) {',
-            '              var targets = [{ vm: ctx.$data, label: "$data" }, { vm: ctx.$parent, label: "$parent" }, { vm: ctx.$root, label: "$root" }];',
+            '              var targets = [ctx.$data, ctx.$parent, ctx.$root];',
             '              for (var i = 0; i < targets.length; i++) {',
-            '                var t = targets[i].vm;',
-            '                if (!t) continue;',
-            '                if (typeof t.userPrice === "function") { t.userPrice(price); result.userPriceWritten = true; result.detail += "userPrice(" + price + "); "; }',
-            '                if (typeof t.validate_display_price === "function") { t.validate_display_price(); validated = true; result.ok = true; result.method = "depth=" + i; result.detail += "validate(); "; break; }',
+            '                var t = targets[i];',
+            '                if (t && typeof t.userPrice === "function") {',
+            '                  t.userPrice(price);',
+            '                  result.detail += "userPrice(" + price + "); ";',
+            '                }',
+            '              }',
+            '              break;',
+            '            }',
+            '          } catch(ex) {}',
+            '          node = node.parentElement;',
+            '        }',
+            '      }',
+            '',
+            '      // 3. Call validate_display_price()',
+            '      var validated = false;',
+            '      if (window.ko) {',
+            '        var node2 = input;',
+            '        while (node2 && !validated) {',
+            '          try {',
+            '            var ctx2 = window.ko.contextFor(node2);',
+            '            if (ctx2) {',
+            '              var targets2 = [ctx2.$data, ctx2.$parent, ctx2.$root];',
+            '              for (var j = 0; j < targets2.length; j++) {',
+            '                var t2 = targets2[j];',
+            '                if (t2 && typeof t2.validate_display_price === "function") {',
+            '                  t2.validate_display_price();',
+            '                  validated = true;',
+            '                  result.detail += "validate_display_price(); ";',
+            '                  break;',
+            '                }',
             '              }',
             '            }',
             '          } catch(ex) {}',
             '          if (validated) break;',
-            '          node = node.parentElement;',
+            '          node2 = node2.parentElement;',
             '        }',
             '      }',
-            '      input.blur();',
+            '',
+            '      // 4. Check container immediately after validate                ',
             '      var c = document.querySelector("#downloadButtons_download");',
-            '      result.detail += "container=" + (c ? c.style.display : "GONE") + ";";',
+            '      result.detail += "container=" + (c ? c.style.display : "GONE") + "; ";',
+            '',
+            '      // 5. NO blur() — it closes the modal.                        ',
+            '      //    Instead, directly force the container visible.           ',
+            '      //    validate_display_price() has already run its checks;    ',
+            '      //    we just need the button to be clickable.                 ',
+            '      if (c) {',
+            '        c.style.display = "";',
+            '        c.style.visibility = "visible";',
+            '        result.detail += "forced container visible; ";',
+            '        // Check what buttons are now inside',
+            '        var btn = c.querySelector("button.download-panel-checkout-button");',
+            '        result.checkoutBtnFound = !!btn;',
+            '        var free = c.querySelector("a.download-panel-free-download-link");',
+            '        result.freeBtnFound = !!free;',
+            '        result.containerHTML = c.innerHTML;',
+            '        result.ok = true;',
+            '      }',
+            '',
             '    } catch(err) { result.error = err.toString(); }',
             '    window.dispatchEvent(new CustomEvent("bc-cart-price-result", { detail: result }));',
             '  });',
-            '',
-            '  // DIAGNOSTIC: dump the data-bind of #downloadButtons_download    // ← NEW',
-            '  // and ALL observable values on the viewmodel at that node.        // ← NEW',
-            '  // This reveals exactly what controls visibility of the container. // ← NEW',
-            '  window.addEventListener("bc-cart-dump-bindings", function() {',
-            '    var report = {};',
-            '    try {',
-            '      var c = document.querySelector("#downloadButtons_download");',
-            '      if (!c) { report.error = "container not in DOM"; window.dispatchEvent(new CustomEvent("bc-cart-bindings-result", { detail: report })); return; }',
-            '',
-            '      // Walk up and collect every data-bind attribute',
-            '      var bindings = [];',
-            '      var node = c;',
-            '      while (node && node !== document.body) {',
-            '        var b = node.getAttribute && node.getAttribute("data-bind");',
-            '        if (b) bindings.push({ tag: node.tagName + (node.id ? "#" + node.id : "") + (node.className ? "." + String(node.className).split(" ")[0] : ""), bind: b });',
-            '        node = node.parentElement;',
-            '      }',
-            '      report.bindings = bindings;',
-            '',
-            '      // Dump all observable values on the viewmodel at the container',
-            '      if (window.ko) {',
-            '        var ctx = window.ko.contextFor(c);',
-            '        if (ctx && ctx.$data) {',
-            '          var vm = ctx.$data;',
-            '          var vals = {};',
-            '          Object.keys(vm).forEach(function(k) {',
-            '            try {',
-            '              var v = vm[k];',
-            '              if (typeof v === "function") {',
-            '                // Try calling it as an observable (no args)',
-            '                try { vals[k] = v(); } catch(e) { vals[k] = "[fn]"; }',
-            '              } else {',
-            '                vals[k] = v;',
-            '              }',
-            '            } catch(e) { vals[k] = "[err]"; }',
-            '          });',
-            '          report.vmValues = vals;',
-            '        }',
-            '      }',
-            '    } catch(err) { report.error = err.toString(); }',
-            '    window.dispatchEvent(new CustomEvent("bc-cart-bindings-result", { detail: report }));',
-            '  });',
-            '',
-            '  console.log("[BC-Cart page-context v5.9] helper ready.");',
+            '  console.log("[BC-Cart page-context v6.0] helper ready.");',
             '})();'
         ].join('\n');
         document.head.appendChild(script);
@@ -187,35 +170,14 @@
         return new Promise(function (resolve) {
             function onResult(e) {
                 window.removeEventListener('bc-cart-price-result', onResult);
-                log('Page-context result: ' + JSON.stringify(e.detail));
-                resolve(e.detail);
+                // Safe summary log — avoid circular structure
+                var d = e.detail;
+                log('Page-context result: ok=' + d.ok + ' checkoutBtn=' + d.checkoutBtnFound + ' freeBtn=' + d.freeBtnFound + ' detail=' + d.detail);
+                if (d.containerHTML) log('containerHTML: ' + d.containerHTML);
+                resolve(d);
             }
             window.addEventListener('bc-cart-price-result', onResult);
             window.dispatchEvent(new CustomEvent('bc-cart-set-price', { detail: { price: price } }));
-        });
-    }
-
-    // Dump bindings from page context and log them
-    function dumpBindings() {
-        return new Promise(function (resolve) {
-            function onResult(e) {
-                window.removeEventListener('bc-cart-bindings-result', onResult);
-                var r = e.detail;
-                log('=== BINDING DUMP ===');
-                if (r.bindings) {
-                    r.bindings.forEach(function(b) {
-                        log('  BIND [' + b.tag + ']: ' + b.bind);
-                    });
-                }
-                if (r.vmValues) {
-                    log('  VM VALUES: ' + JSON.stringify(r.vmValues));
-                }
-                if (r.error) log('  ERROR: ' + r.error);
-                log('=== END DUMP ===');
-                resolve(r);
-            }
-            window.addEventListener('bc-cart-bindings-result', onResult);
-            window.dispatchEvent(new CustomEvent('bc-cart-dump-bindings'));
         });
     }
 
@@ -309,11 +271,13 @@
         var compoundH4 = digitalItem.querySelector('h4.compound-button, h4.ft.compound-button');
         var buyBtn     = compoundH4 ? compoundH4.querySelector('button') : null;
         if (!buyBtn) { showBanner('⚠️ Buy button not found — skipping.', '#e67e22'); advance(); return; }
+        log('Step 4: buy button = "' + buyBtn.textContent.trim() + '"');
 
         showBanner('🛒 Opening modal for "' + title + '"…');
         buyBtn.click();
         log('Step 5: clicked.');
 
+        log('Step 6: waiting for #userPrice…');
         try { await waitForElement('#userPrice'); }
         catch (_) { showBanner('⚠️ Price input did not appear — skipping.', '#e67e22'); advance(); return; }
         await wait(400);
@@ -321,41 +285,41 @@
         if (!priceInput) { showBanner('⚠️ #userPrice vanished — skipping.', '#e67e22'); advance(); return; }
         log('Step 6: found, value="' + priceInput.value + '"');
 
-        // ── DIAGNOSTIC: dump bindings BEFORE setting price ─────────────────  // ← NEW
-        log('--- PRE-PRICE BINDING DUMP ---');
-        await dumpBindings();
-        log('--- END PRE-PRICE BINDING DUMP ---');
-
         showBanner('💰 Entering ' + price + ' for "' + title + '"…');
         var result = await setPriceViaPageContext(price);
-        log('Step 7 complete: ' + JSON.stringify(result));
+        log('Step 7 complete.');
 
-        await wait(600);
+        // Give the forced style change time to render
+        await wait(300);
 
-        // ── DIAGNOSTIC: dump bindings AFTER setting price ──────────────────  // ← NEW
-        log('--- POST-PRICE BINDING DUMP ---');
-        await dumpBindings();
-        log('--- END POST-PRICE BINDING DUMP ---');
-
-        log('Step 8: waiting for checkout container…');
-        var container;
-        try { container = await waitForCheckoutVisible(8000); }
-        catch (e) {
-            log('Step 8 failed: ' + e.message);
-            // Do NOT advance — leave the page open so you can inspect it
-            showBanner('⚠️ DIAGNOSTIC MODE: page left open. Check console for binding dump.', '#8e44ad');
-            return;  // ← does not advance, lets you read the full log
+        // Step 8: find and click the checkout button directly                   // ← KEY
+        // The container was force-shown by the page-context helper.             // ← KEY
+        // No MutationObserver needed.                                           // ← KEY
+        var container = document.querySelector('#downloadButtons_download');
+        if (!container) {
+            log('Step 8: container not in DOM — skipping.');
+            showBanner('⚠️ No checkout container — skipping.', '#e67e22');
+            advance(); return;
         }
+        log('Step 8: container display="' + container.style.display + '"');
 
         var checkoutBtn = container.querySelector('button.download-panel-checkout-button');
         if (checkoutBtn) {
-            log('Step 9: clicking "' + checkoutBtn.textContent.trim() + '"');
+            log('Step 9: clicking checkout button: "' + checkoutBtn.textContent.trim() + '"');
             showBanner('🛒 Adding to cart: "' + title + '"…');
             checkoutBtn.click();
+            log('Step 9: done.');
         } else {
+            // Log full container HTML for diagnosis
+            log('Step 9: no checkout button. containerHTML: ' + container.innerHTML);
             var freeLink = document.querySelector('a.download-panel-free-download-link');
-            if (freeLink) { freeLink.click(); }
-            else { log('Step 9 FAILED. innerHTML: ' + container.innerHTML); }
+            if (freeLink) {
+                log('Step 9: free download link found — clicking.');
+                showBanner('📥 Free download: "' + title + '"…');
+                freeLink.click();
+            } else {
+                showBanner('⚠️ No checkout button found — skipping.', '#e67e22');
+            }
         }
 
         setTimeout(advance, ADVANCE_DELAY);
