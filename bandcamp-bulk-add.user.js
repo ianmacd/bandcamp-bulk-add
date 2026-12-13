@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      7.70
+// @version      7.71
 // @description  Queues every digital release on a Bandcamp /music page and POSTs
 //               each directly to the Bandcamp cart API — no modal interaction
 //               except for NYP releases, where the modal is opened briefly to
@@ -19,13 +19,13 @@
 //               Free e-mail downloads (no .buyItemExtra and a "Free Download"
 //               button) are skipped: they are not sold through the cart, and
 //               data-tralbum misreports them as fixed-price.
-//               Optional price limit: if the Tampermonkey variable
-//               bc_cart_max_price (Storage tab of the script, or the menu
-//               command) is set to a number above 0, any release whose price is
-//               at or above it is skipped and counted: only prices below the
-//               limit are added. 0 (the default) means no limit. The limit is
-//               one number, compared with the price in the release's own
-//               currency (no conversion).
+//               Optional price limits, one per currency: the Tampermonkey
+//               variable bc_cart_max_prices (Storage tab of the script, or the
+//               menu command) is an object such as {"GBP":20,"USD":25}. A
+//               release whose price is at or above the limit for ITS OWN
+//               currency is skipped and counted: only prices below the limit
+//               are added. A currency with no entry (or an unknown currency)
+//               has no limit. No conversion is made.
 //               Currency symbol resolution (in priority order):
 //                 1. DOM: bare ISO code in .buyItemExtra (e.g. "SEK")
 //                 2. DOM: leading symbol before first digit (e.g. "£9.99")
@@ -221,6 +221,8 @@
 //               (v7.69 skipped only prices above it). The banner, status line,
 //               menu prompt and summary were reworded to match ("at or over
 //               the price limit"). 0 still means no limit.
+//               v7.71: the single limit is replaced by one limit per currency
+//               (bc_cart_max_prices). The old bc_cart_max_price is deleted.
 // @author       You
 // @match        *://*.bandcamp.com/music
 // @match        *://*.bandcamp.com/album/*
@@ -255,7 +257,8 @@
 
     // Shared by all tabs, deliberately: settings and a cache.
     const DELAY_KEY     = 'bc_cart_delay';
-    const MAX_PRICE_KEY = 'bc_cart_max_price';     // 0 = no limit (see getMaxPrice)
+    const MAX_PRICES_KEY    = 'bc_cart_max_prices';  // { "GBP": 20, … } (see getMaxPrices)
+    const MAX_PRICE_KEY_OLD = 'bc_cart_max_price';   // v7.70 and earlier: deleted
     const GRID_KEY      = 'bc_cart_grid_cache2';   // { "<music URL>": { time, urls, titles } }
     const GRID_KEY_OLD  = 'bc_cart_grid_cache';    // v7.64 and earlier: one grid only
     const DELAY_DEFAULT = 1500;
@@ -306,6 +309,10 @@
     // added nothing. Set in processPage.
     var lastAdd = null;
 
+    // Set when this page's release was skipped for being at or over its
+    // currency's limit: { iso, limit }. Null otherwise. Set in processPage.
+    var lastLimitHit = null;
+
     // Why the last in-place side-cart update failed (set by log(); shown in the
     // banner after a fallback reload).
     var lastSideCartNote = '';
@@ -320,32 +327,70 @@
         return (!isNaN(v) && v >= 200) ? v : DELAY_DEFAULT;
     }
 
-    // ── Maximum price (v7.69, exclusive since v7.70) ─────────────────────────────
+    // ── Price limits per currency (v7.71) ────────────────────────────────────────
     //
-    // The Tampermonkey variable bc_cart_max_price is a number: releases priced
-    // at or above it are skipped, so only prices below it are added. 0 (or
-    // anything that is not a number above 0) means "no limit". It is read afresh
-    // for every release, so a change made in the Storage tab takes effect on the
-    // next release of a run in progress. It is a single figure for all
-    // currencies and is compared with the release's price in that release's own
-    // currency.
+    // bc_cart_max_prices is an object { "<ISO code>": limit }. A release priced
+    // at or above the limit for its own currency is skipped, so only lower
+    // prices are added. A currency with no entry has no limit. The object is
+    // read afresh for every release, so an edit made in the Storage tab takes
+    // effect on the next release of a run in progress. No conversion is made.
 
-    function getMaxPrice() {
-        var raw = GM_getValue(MAX_PRICE_KEY, 0);
-        var v = parseFloat(String(raw).replace(',', '.'));
-        return (!isNaN(v) && v > 0) ? v : 0;
+    function normaliseLimits(raw) {
+        if (typeof raw === 'string') {
+            try { raw = JSON.parse(raw); } catch (_) { return {}; }
+        }
+        var out = {};
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+        Object.keys(raw).forEach(function (k) {
+            var code = String(k).trim().toUpperCase();
+            var v = parseFloat(String(raw[k]).replace(',', '.'));
+            if (/^[A-Z]{3}$/.test(code) && !isNaN(v) && v > 0) out[code] = v;
+        });
+        return out;
+    }
+
+    function getMaxPrices() {
+        return normaliseLimits(GM_getValue(MAX_PRICES_KEY, {}));
+    }
+
+    // The limit for one currency, or 0 for none.
+    function getLimitFor(iso) {
+        return iso ? (getMaxPrices()[String(iso).toUpperCase()] || 0) : 0;
+    }
+
+    function formatLimits(limits) {
+        return Object.keys(limits).sort().map(function (k) {
+            return k + '=' + limits[k];
+        }).join(', ');
+    }
+
+    // "GBP=20, usd: 25; SEK 50" → { GBP: 20, USD: 25, SEK: 50 }.
+    // Entries that cannot be read are returned in "bad". A value of 0 omits
+    // the currency (no limit). Decimals use a full stop.
+    function parseLimitsText(text) {
+        var limits = {}, bad = [];
+        text.split(/[,;\n]+/).forEach(function (part) {
+            var t = part.trim();
+            if (!t) return;
+            var m = /^([A-Za-z]{3})\s*[=:]?\s*(\d+(?:\.\d+)?)$/.exec(t);
+            if (!m) { bad.push(t); return; }
+            var v = parseFloat(m[2]);
+            if (v > 0) limits[m[1].toUpperCase()] = v;
+        });
+        return { limits: limits, bad: bad };
     }
 
     // Write the default once, so that the variable is listed in the script's
-    // Storage tab (Tampermonkey shows only values that have been saved).
+    // Storage tab; remove the single-number variable of v7.70 and earlier.
     try {
-        if (GM_getValue(MAX_PRICE_KEY, null) === null) GM_setValue(MAX_PRICE_KEY, 0);
+        if (GM_getValue(MAX_PRICES_KEY, null) === null) GM_setValue(MAX_PRICES_KEY, {});
+        GM_deleteValue(MAX_PRICE_KEY_OLD);
     } catch (_) {}
 
     // ── Logging ──────────────────────────────────────────────────────────────────
 
     function log(msg) {
-        console.log('[BC-Cart v7.70] ' + msg);
+        console.log('[BC-Cart v7.71] ' + msg);
         // Remember why the in-place side-cart update failed (shown after a
         // fallback reload).
         var m = /^(?:updateSideCartInPlace: |refreshSideCart: the in-place update threw: )(.*)$/.exec(msg);
@@ -434,7 +479,7 @@
         return parts.join(', ');
     }
 
-    // ── Menu commands: delay and maximum price ───────────────────────────────────
+    // ── Menu commands: delay and price limits ────────────────────────────────────
 
     (function registerDelayMenu() {
         var current = parseInt(GM_getValue(DELAY_KEY, DELAY_DEFAULT), 10);
@@ -461,31 +506,33 @@
     })();
 
     (function registerMaxPriceMenu() {
-        var current = getMaxPrice();
+        var label = formatLimits(getMaxPrices()) || 'none';
+        if (label.length > 50) label = label.substring(0, 47) + '…';
         GM_registerMenuCommand(
-            '💰 Maximum price per release: ' + (current > 0 ? current : 'no limit') +
-            ' (click to change)',
+            '💰 Price limits per currency: ' + label + ' (click to change)',
             function () {
-                var cur = getMaxPrice();
+                var cur = getMaxPrices();
                 var input = prompt(
-                    'Maximum price per release. A release priced at or above ' +
-                    'this figure is skipped; only lower prices are added.\n' +
-                    'Enter 0 for no limit.\n\n' +
-                    'The figure is compared with the price in the release\'s own ' +
-                    'currency; no conversion is made, and it is the same for ' +
-                    'every currency.\n' +
-                    'Current: ' + (cur > 0 ? cur : '0 (no limit)'),
-                    String(cur)
+                    'Maximum price per currency, for example:\n' +
+                    'GBP=20, USD=25, SEK=50, JPY=100\n\n' +
+                    'A release priced at or above the limit for its own currency ' +
+                    'is skipped; only lower prices are added.\n' +
+                    'A currency that is not listed has no limit. ' +
+                    'No conversion is made.\n' +
+                    'Empty = no limits at all.',
+                    formatLimits(cur)
                 );
                 if (input === null) return;
-                var val = parseFloat(input.trim().replace(',', '.'));
-                if (isNaN(val) || val < 0) {
-                    alert('Not a valid amount. The limit has not been changed.');
+                var parsed = parseLimitsText(input);
+                if (parsed.bad.length) {
+                    alert('Could not read: ' + parsed.bad.join(' | ') +
+                          '\nNothing has been changed.');
                     return;
                 }
-                GM_setValue(MAX_PRICE_KEY, val);
-                log('Maximum price set to: ' + val + (val > 0 ? '' : ' (no limit)'));
-                alert('Maximum price set to ' + (val > 0 ? val : '0 (no limit)') +
+                GM_setValue(MAX_PRICES_KEY, parsed.limits);
+                var shown = formatLimits(parsed.limits) || 'none';
+                log('Price limits set to: ' + shown);
+                alert('Price limits set to: ' + shown +
                       '.\nReload the page for the new value to appear in the menu.');
             }
         );
@@ -2247,6 +2294,7 @@
     async function processPage(queue, advance, progress) {
 
         lastAdd = null;
+        lastLimitHit = null;
 
         log('Step 1: waiting for script[data-tralbum]…');
         try { await waitForElement('script[data-tralbum]'); }
@@ -2328,22 +2376,32 @@
             log('Step 4: modal minimum = ' + tb.minPrice + ' ' + displayCurrency);
         }
 
-        // Maximum price (v7.69; exclusive since v7.70). The price is now known,
-        // for every kind of release. A limit of 0 means none. A price at or
-        // above the limit is skipped, so only lower prices are added. The
-        // comparison is made in whole hundredths, so that a price equal to the
-        // limit is always recognised as equal, whatever floating-point noise
-        // the two numbers carry. This comes before the discography warning (and
-        // its pause), so that a skipped release triggers neither, and before
-        // anything is sent to the cart.
-        var maxPrice = getMaxPrice();
-        if (maxPrice > 0 && Math.round(tb.minPrice * 100) >= Math.round(maxPrice * 100)) {
+        // Price limit for this release's currency (v7.71). The price is known
+        // by now, for every kind of release. A price at or above the limit for
+        // its own currency is skipped, so only lower prices are added. A
+        // currency with no entry, or one that cannot be determined, has no
+        // limit. The comparison is made in whole hundredths, so that a price
+        // equal to the limit is always recognised as equal. This comes before
+        // the discography warning (and its pause) and before anything is sent
+        // to the cart.
+        var itemIso = String(
+            resolveItemIso(tb, modalIso, displayCurrency, readDomIso(digitalItem), '') ||
+            modalIso || readDomIso(digitalItem) ||
+            (/^[A-Z]{3}$/.test(tb.currency || '') ? tb.currency : '') || ''
+        ).toUpperCase();
+        var limit = getLimitFor(itemIso);
+        log('Step 4b: currency "' + (itemIso || '?') + '", price ' +
+            tb.minPrice.toFixed(2) + ', limit ' + (limit > 0 ? limit.toFixed(2) : 'none'));
+        if (!itemIso && Object.keys(getMaxPrices()).length) {
+            log('Step 4b: WARNING — the currency could not be determined, so no limit is applied');
+        }
+        if (limit > 0 && Math.round(tb.minPrice * 100) >= Math.round(limit * 100)) {
             incStat(STAT_EXPENSIVE);
-            log('Step 4b: price ' + tb.minPrice.toFixed(2) + ' is at or above the limit ' +
-                maxPrice.toFixed(2) + ' (currency ' + (tb.currency || '?') + ') — skipping');
+            lastLimitHit = { iso: itemIso, limit: limit };
+            log('Step 4b: price is at or above the ' + itemIso + ' limit — skipping');
             showBanner('💸 At or over the price limit: "' + tb.title + '" costs ' +
                        displayCurrency + tb.minPrice.toFixed(2) + ' (limit ' +
-                       maxPrice.toFixed(2) + ') — skipping.', '#7f8c8d');
+                       itemIso + ' ' + limit.toFixed(2) + ') — skipping.', '#7f8c8d');
             if (advance) setTimeout(advance, getDelay());
             return;
         }
@@ -2868,8 +2926,10 @@
             } else if (getStat(STAT_NODIG)) {
                 setRowStatus('ℹ️ No digital option — nothing was added.');
             } else if (getStat(STAT_EXPENSIVE)) {
-                setRowStatus('💸 Skipped — the price is not below the limit (' +
-                             getMaxPrice().toFixed(2) + ').');
+                setRowStatus('💸 Skipped — the price is not below the limit' +
+                             (lastLimitHit
+                                 ? ' (' + lastLimitHit.iso + ' ' + lastLimitHit.limit.toFixed(2) + ')'
+                                 : '') + '.');
             } else {
                 setRowStatus('⚠️ Not added — see the message at the foot of the page.');
             }
