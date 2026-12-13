@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      4.4
+// @version      4.5
 // @description  Queues every digital release on a Bandcamp /music page and, for
 //               each one, enters the correct minimum price and clicks the
 //               "Download Now" (Add to Cart) button.
@@ -43,9 +43,25 @@
         });
     }
 
+    // Bypass AdGuard Popup Blocker's patched Element.prototype.click.            // ← KEY FIX
+    //                                                                            // ← KEY FIX
+    // AdGuard replaces .click() with its own interceptor and blocks synthetic   // ← KEY FIX
+    // clicks that would trigger navigation (confirmed in diagnostic, file 3,    // ← KEY FIX
+    // lines 154-161). dispatchEvent() is NOT patched by AdGuard.                // ← KEY FIX
+    //                                                                            // ← KEY FIX
+    // We use this for EVERY element click in the script.                        // ← KEY FIX
+    function syntheticClick(el) {                                                 // ← KEY FIX
+        el.dispatchEvent(new MouseEvent('click', {                               // ← KEY FIX
+            bubbles:    true,                                                    // ← KEY FIX
+            cancelable: true,                                                    // ← KEY FIX
+            view:       window,                                                  // ← KEY FIX
+            detail:     1,                                                       // ← KEY FIX
+        }));                                                                     // ← KEY FIX
+    }                                                                            // ← KEY FIX
+
     // Wait for #downloadButtons_download to become visible.
-    // Knockout's validate_display_price() toggles its display style.
-    // We observe the style attribute directly rather than polling.
+    // Knockout's validate_display_price() sets its display style when the
+    // entered price is valid.
     function waitForCheckoutVisible(timeoutMs) {
         timeoutMs = timeoutMs || 8000;
         return new Promise(function (resolve, reject) {
@@ -85,30 +101,16 @@
     }
 
     // Set the Knockout-controlled #userPrice input.
-    //
-    // Knockout's binding is: event: { change: function(){ validate_display_price(); } }
-    // [confirmed from diagnostic, file 3 line 142]
-    //
-    // The user confirmed that manually deleting the field content and re-entering
-    // the value makes the checkout button appear. Our script must mirror this:
-    //
-    //   1. focus()
-    //   2. Clear to ''  → fire 'input' + 'change'  (Knockout sees: had-value → empty)
-    //   3. Set to price → fire 'input' + 'change'  (Knockout sees: empty → valid-price)
-    //   4. blur()                                   (native change fires; validate_display_price runs)
-    //
-    // This is the only sequence that reliably makes #downloadButtons_download visible.
+    // focus → clear → 'input'+'change' → set value → 'input'+'change' → blur
+    // The blur fires Knockout's change handler (validate_display_price).
     function setPriceInput(el, value) {
         el.focus();
-        // Step 1: clear the field
         el.value = '';
         el.dispatchEvent(new Event('input',  { bubbles: true }));
         el.dispatchEvent(new Event('change', { bubbles: true }));
-        // Step 2: enter the price
         el.value = value;
         el.dispatchEvent(new Event('input',  { bubbles: true }));
         el.dispatchEvent(new Event('change', { bubbles: true }));
-        // Step 3: leave the field — triggers Knockout's change handler
         el.blur();
     }
 
@@ -124,7 +126,7 @@
                 borderRadius: '6px', background: '#1da0c3', color: '#fff',
             });
             grid.parentNode.insertBefore(btn, grid);
-            GM_registerMenuCommand('🛒 Add All Digital Releases to Cart', function () { btn.click(); });
+            GM_registerMenuCommand('🛒 Add All Digital Releases to Cart', function () { syntheticClick(btn); });
 
             btn.addEventListener('click', function () {
                 var anchors = Array.from(document.querySelectorAll('#music-grid li[data-item-id] a[href]'));
@@ -183,9 +185,7 @@
 
         // 3. Read minimum price from data-tralbum.
         //    minimum_price_nonzero is the correct floor for all item types.
-        //    Confirmed: NYP item has minimum_price=0, minimum_price_nonzero=7.
-        //               Fixed item has minimum_price=7, minimum_price_nonzero=7.
-        //    minimum_price_nonzero is always the right field. [files 1 & 2]
+        //    Both fixed and NYP items have it set to the actual floor.
         var price = '0';
         try {
             var scriptEl = document.querySelector('script[data-tralbum]');
@@ -208,27 +208,22 @@
         var buyBtn     = compoundH4 ? compoundH4.querySelector('button') : null;
         if (!buyBtn) { showBanner('⚠️ Buy button not found — skipping.', '#e67e22'); advance(); return; }
 
-        // 5. Open the price modal
+        // 5. Open the price modal using syntheticClick to bypass AdGuard.       // ← KEY FIX
         showBanner('🛒 Opening modal for "' + title + '"…');
-        buyBtn.click();
+        syntheticClick(buyBtn);
 
         // 6. Wait for #userPrice
         var priceInput;
         try { priceInput = await waitForElement('#userPrice'); }
         catch (_) { showBanner('⚠️ Price input did not appear — skipping.', '#e67e22'); advance(); return; }
 
-        // Brief pause to let the modal fully render before touching the input
         await wait(400);
 
-        // 7. Set the price using the clear-then-set sequence.
-        //    This is the only approach that triggers Knockout's change handler
-        //    and makes #downloadButtons_download become visible.
+        // 7. Set the price (Knockout-compatible event sequence)
         showBanner('💰 Entering ' + price + ' for "' + title + '" (' + queue.length + ' left after this)');
         setPriceInput(priceInput, price);
 
-        // 8. Wait for Knockout to show #downloadButtons_download.
-        //    validate_display_price() runs after the change event and sets
-        //    the container's display style. We observe it directly.
+        // 8. Wait for Knockout to show #downloadButtons_download
         var container;
         try {
             container = await waitForCheckoutVisible(6000);
@@ -237,21 +232,20 @@
             advance(); return;
         }
 
-        // 9. Click "Download Now" — the sole button inside #downloadButtons_download.
-        //    Confirmed from diagnostic: one button only, not disabled. [file 3, line 493]
-        //    The "OK" (PayPal) button is outside this container. [file 3, line 497]
+        // 9. Click "Download Now" using syntheticClick to bypass AdGuard.       // ← KEY FIX
+        //    Scoped to #downloadButtons_download to avoid the "OK"/PayPal
+        //    button which also has class download-panel-checkout-button.
         var checkoutBtn = container.querySelector('button.download-panel-checkout-button');
         if (checkoutBtn) {
             showBanner('🛒 Clicking "Download Now" for "' + title + '"…');
-            checkoutBtn.click();
+            syntheticClick(checkoutBtn);                                          // ← KEY FIX
         } else {
-            // Genuinely free release: free download link appears instead
             var freeLink = document.querySelector('a.download-panel-free-download-link');
             if (freeLink) {
                 showBanner('📥 Clicking free download for "' + title + '"…');
-                freeLink.click();
+                syntheticClick(freeLink);                                         // ← KEY FIX
             } else {
-                showBanner('⚠️ No button found in checkout container — skipping.', '#e67e22');
+                showBanner('⚠️ No checkout button found — skipping.', '#e67e22');
             }
         }
 
