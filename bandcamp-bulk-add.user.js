@@ -1,11 +1,11 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      7.6
+// @version      7.7
 // @description  Queues every digital release on a Bandcamp /music page and POSTs
 //               each directly to the Bandcamp cart API — no modal interaction.
-//               NYP releases: opens the modal briefly to read the price
-//               placeholder, then closes it and submits via the API.
+//               NYP releases: opens the modal briefly to read absoluteMinCurrency
+//               from the Knockout viewmodel, then closes and submits via the API.
 // @author       You
 // @match        *://*.bandcamp.com/music
 // @match        *://*.bandcamp.com/album/*
@@ -28,7 +28,7 @@
 
     const path = location.pathname.replace(/\/$/, '');
 
-    function log(msg) { console.log('[BC-Cart v7.6] ' + msg); }
+    function log(msg) { console.log('[BC-Cart v7.7] ' + msg); }
     function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
 
     function waitForElement(selector, timeoutMs) {
@@ -111,58 +111,48 @@
         }
     }
 
-    // For NYP releases, open the buy modal just long enough to read the
-    // placeholder on #userPrice, which is the per-release library minimum
-    // rendered server-side. Then dismiss the modal with Escape.
+    // For NYP releases: open the buy modal, read absoluteMinCurrency from the
+    // Knockout viewmodel (the per-release library-addition minimum), then close.
     async function readModalMinPrice(digitalItem) {
-        var compoundH4 = digitalItem.querySelector('h4.compound-button, h4.ft.compound-button');
-        var buyBtn     = compoundH4 ? compoundH4.querySelector('button') : null;
-        if (!buyBtn) {
-            log('readModalMinPrice: no buy button found');
-            return 0;
-        }
+        var buyBtn = digitalItem.querySelector('button');
+        if (!buyBtn) { log('readModalMinPrice: no buy button'); return 0; }
 
-        log('readModalMinPrice: clicking buy button to open modal…');
+        log('readModalMinPrice: clicking buy button…');
         buyBtn.click();
 
-        try {
-            await waitForElement('#userPrice', 8000);
-        } catch (_) {
-            log('readModalMinPrice: #userPrice did not appear');
-            return 0;
+        var input = null;
+        for (var i = 0; i < 40; i++) {
+            await wait(100);
+            input = document.querySelector('#userPrice');
+            if (input) break;
         }
-
-        // Brief pause for Bandcamp to finish rendering the input attributes
-        await wait(300);
-
-        var input = document.querySelector('#userPrice');
-        if (!input) {
-            log('readModalMinPrice: #userPrice vanished');
-            return 0;
-        }
-
-        // Log everything so we can confirm the right attribute
-        log('readModalMinPrice: placeholder="' + input.placeholder +
-            '" min="' + input.min +
-            '" value="' + input.value +
-            '" data-min="' + input.getAttribute('data-min') + '"');
-
-        // The placeholder is the library minimum as displayed to the user
-        var fromPlaceholder = parseFloat(input.placeholder);
-        var fromMin         = parseFloat(input.min);
-        var fromDataMin     = parseFloat(input.getAttribute('data-min'));
+        if (!input) { log('readModalMinPrice: #userPrice never appeared'); return 0; }
+        await wait(400);
 
         var minPrice = 0;
-        if (!isNaN(fromDataMin) && fromDataMin > 0)     minPrice = fromDataMin;
-        else if (!isNaN(fromMin) && fromMin > 0)        minPrice = fromMin;
-        else if (!isNaN(fromPlaceholder) && fromPlaceholder > 0) minPrice = fromPlaceholder;
+        try {
+            var vm = ko.dataFor(input);
+            // absoluteMinCurrency holds the library-addition minimum, e.g. "€0.50 EUR"
+            var raw = ko.unwrap(vm.absoluteMinCurrency) || '';
+            log('readModalMinPrice: absoluteMinCurrency = "' + raw + '"');
+            var numeric = raw.replace(/[^\d.]/g, '');
+            minPrice = parseFloat(numeric) || 0;
+            log('readModalMinPrice: resolved minPrice = ' + minPrice);
+        } catch (e) {
+            log('readModalMinPrice: ko.dataFor failed: ' + e);
+        }
 
-        log('readModalMinPrice: resolved minPrice=' + minPrice);
-
-        // Dismiss the modal cleanly with Escape
-        document.dispatchEvent(new KeyboardEvent('keydown', {
-            key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true
-        }));
+        // Close via the modal's own close button — no synthetic key events
+        await wait(100);
+        var closer = document.querySelector(
+            '.lightbox-closer, .close-modal, .close-button, .overlay-closer, .modal-closer'
+        );
+        if (closer) {
+            closer.click();
+            log('readModalMinPrice: closed via ' + (closer.className || closer.tagName));
+        } else {
+            log('readModalMinPrice: no close button found');
+        }
         await wait(300);
 
         return minPrice;
@@ -222,11 +212,14 @@
             return { ok: false, parsed: addResult.parsed };
         }
 
+        var currency = '';
+        try { currency = addResult.parsed.cart_data.currency; } catch (_) {}
+
         return {
             ok:         true,
             parsed:     addResult.parsed,
             libraryMin: tb.minPrice,
-            currency:   addResult.parsed.currency
+            currency:   currency,
         };
     }
 
@@ -311,8 +304,8 @@
         log('Step 3: title="' + tb.title + '" type=' + tb.itemType +
             ' id=' + tb.itemId + ' isNYP=' + tb.isNYP + ' minPrice=' + tb.minPrice);
 
-        // Step 4: for NYP releases, open the modal to read the library minimum
-        // from the price input placeholder, then close it before any API call.
+        // Step 4: for NYP releases, open the modal briefly to read
+        // absoluteMinCurrency from the Knockout viewmodel, then close it.
         if (tb.isNYP) {
             log('Step 4: NYP release — reading library minimum from modal…');
             var modalMin = await readModalMinPrice(digitalItem);
