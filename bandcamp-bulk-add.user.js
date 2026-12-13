@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      7.31
+// @version      7.34
 // @description  Queues every digital release on a Bandcamp /music page and POSTs
 //               each directly to the Bandcamp cart API — no modal interaction
 //               except for NYP releases, where the modal is opened briefly to
@@ -21,13 +21,16 @@
 //               a "More from <Label>" (.back-to-label-link) anchor is present,
 //               otherwise the artist's own host — then queues the current
 //               release plus all following ones.
-//               Grid URLs are read from the data-client-items JSON attribute on
-//               <ol#music-grid>, which contains the full catalogue regardless of
-//               size. Falls back to <li> href scraping for small catalogues.
+//               Grid URLs are read by merging server-rendered <li> anchors
+//               (first ~16, in correct grid order) with the data-client-items
+//               JSON attribute on <ol#music-grid> (remaining releases).
 //               Both buttons display exact release counts before being clicked.
 //               The banner shows "X of Y" progress during a run.
 //               The delay between releases is adjustable via the Tampermonkey
 //               menu (persisted with GM_setValue).
+//               If the browser is closed or navigates away mid-queue, a resume
+//               prompt is shown on the next album/track page load offering to
+//               continue or discard the interrupted queue.
 // @author       You
 // @match        *://*.bandcamp.com/music
 // @match        *://*.bandcamp.com/album/*
@@ -49,6 +52,7 @@
     const QUEUE_KEY     = 'bc_cart_queue';
     const ACTIVE_KEY    = 'bc_cart_active';
     const TOTAL_KEY     = 'bc_cart_total';   // original queue size, for X of Y display
+    const NEXT_KEY      = 'bc_cart_next';    // URL the script intends to navigate to next
     const DELAY_KEY     = 'bc_cart_delay';   // per-session delay override (ms)
     const DELAY_DEFAULT = 1500;              // fallback when no override is set
 
@@ -57,7 +61,7 @@
 
     var aborted = false;
 
-    // ── Delay helpers ────────────────────────────────────────────────────────────
+    // ── Delay helper ─────────────────────────────────────────────────────────────
 
     function getDelay() {
         var v = parseInt(GM_getValue(DELAY_KEY, DELAY_DEFAULT), 10);
@@ -66,7 +70,7 @@
 
     // ── Logging ──────────────────────────────────────────────────────────────────
 
-    function log(msg) { console.log('[BC-Cart v7.31] ' + msg); }
+    function log(msg) { console.log('[BC-Cart v7.34] ' + msg); }
     function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
 
     // ── Delay menu command ───────────────────────────────────────────────────────
@@ -172,11 +176,16 @@
         if (btn) btn.parentNode.removeChild(btn);
     }
 
-    function abortQueue() {
-        aborted = true;
+    function clearQueueState() {
         GM_deleteValue(QUEUE_KEY);
         GM_deleteValue(ACTIVE_KEY);
         GM_deleteValue(TOTAL_KEY);
+        GM_deleteValue(NEXT_KEY);
+    }
+
+    function abortQueue() {
+        aborted = true;
+        clearQueueState();
         hideAbortButton();
         showBanner('⛔ Aborted — queue cleared.', '#c0392b');
         log('Queue aborted by user.');
@@ -240,11 +249,11 @@
 
     // ── Grid URL fetcher ─────────────────────────────────────────────────────────
     //
-    // Bandcamp server-renders only the first 16 releases as <li> children.
-    // The FULL catalogue is stored in the data-client-items attribute on
-    // <ol id="music-grid"> as entity-encoded JSON: [{page_url, title, …}, …].
-    // We parse that attribute first; if absent (small catalogues) we fall back
-    // to scraping the rendered <li> anchors.
+    // Bandcamp server-renders the first ~16 releases as <li> children (in correct
+    // grid order, newest-first). The remaining releases are in the data-client-items
+    // attribute on <ol#music-grid> as entity-encoded JSON: [{page_url, …}, …].
+    // We read <li> anchors first (to preserve grid order), then append any URLs from
+    // data-client-items that were not already seen. The seen map deduplicates.
 
     function fetchGridUrls(musicUrl, callback) {
         log('fetchGridUrls: ' + musicUrl);
@@ -262,11 +271,22 @@
                 var doc        = parser.parseFromString(resp.responseText, 'text/html');
                 var seen = {}, urls = [];
 
-                // Primary: data-client-items JSON — contains ALL releases.
+                // Pass 1: server-rendered <li> anchors — first ~16 in correct grid order.
+                var anchors = Array.from(
+                    doc.querySelectorAll('#music-grid li[data-item-id] a[href]'));
+                anchors.forEach(function (a) {
+                    var url = normaliseUrl(
+                        new URL(a.getAttribute('href'), gridOrigin).href);
+                    if (!seen[url]) { seen[url] = true; urls.push(url); }
+                });
+                log('fetchGridUrls: <li> pass → ' + urls.length + ' release(s)');
+
+                // Pass 2: data-client-items JSON — remaining releases not server-rendered.
                 var grid = doc.querySelector('ol#music-grid');
                 var clientItemsAttr = grid && grid.getAttribute('data-client-items');
                 if (clientItemsAttr) {
                     try {
+                        var beforeCount = urls.length;
                         var items = JSON.parse(clientItemsAttr);
                         items.forEach(function (item) {
                             if (!item.page_url) return;
@@ -274,22 +294,11 @@
                                 new URL(item.page_url, gridOrigin).href);
                             if (!seen[url]) { seen[url] = true; urls.push(url); }
                         });
-                        log('fetchGridUrls: data-client-items → ' + urls.length + ' release(s)');
+                        log('fetchGridUrls: data-client-items added ' +
+                            (urls.length - beforeCount) + ' more release(s)');
                     } catch (e) {
                         log('fetchGridUrls: data-client-items parse error: ' + e);
                     }
-                }
-
-                // Fallback: rendered <li> anchors (catalogues of ≤16 releases).
-                if (!urls.length) {
-                    var anchors = Array.from(
-                        doc.querySelectorAll('#music-grid li[data-item-id] a[href]'));
-                    anchors.forEach(function (a) {
-                        var url = normaliseUrl(
-                            new URL(a.getAttribute('href'), gridOrigin).href);
-                        if (!seen[url]) { seen[url] = true; urls.push(url); }
-                    });
-                    log('fetchGridUrls: <li> fallback → ' + urls.length + ' release(s)');
                 }
 
                 log('fetchGridUrls: total ' + urls.length + ' release(s)');
@@ -664,6 +673,13 @@
 
             function readLocalGridUrls() {
                 var seen = {}, urls = [];
+                // <li> anchors first (correct grid order), then data-client-items.
+                Array.from(
+                    document.querySelectorAll('#music-grid li[data-item-id] a[href]')
+                ).forEach(function (a) {
+                    var url = normaliseUrl(a.href);
+                    if (!seen[url]) { seen[url] = true; urls.push(url); }
+                });
                 var clientItemsAttr = grid.getAttribute('data-client-items');
                 if (clientItemsAttr) {
                     try {
@@ -675,14 +691,6 @@
                             if (!seen[url]) { seen[url] = true; urls.push(url); }
                         });
                     } catch (_) {}
-                }
-                if (!urls.length) {
-                    Array.from(
-                        document.querySelectorAll('#music-grid li[data-item-id] a[href]')
-                    ).forEach(function (a) {
-                        var url = normaliseUrl(a.href);
-                        if (!seen[url]) { seen[url] = true; urls.push(url); }
-                    });
                 }
                 return urls;
             }
@@ -703,6 +711,7 @@
                 GM_setValue(QUEUE_KEY,  JSON.stringify(urls2));
                 GM_setValue(ACTIVE_KEY, '1');
                 GM_setValue(TOTAL_KEY,  urls2.length);
+                GM_setValue(NEXT_KEY,   urls2[0]);
                 showBanner('▶ Queued ' + urls2.length + ' release(s). Starting…');
                 setTimeout(function () { location.href = urls2[0]; }, 800);
             });
@@ -717,8 +726,60 @@
     // ── Phase 2a: queue mode ─────────────────────────────────────────────────────
 
     if (GM_getValue(ACTIVE_KEY, '') === '1') {
+
+        var currentUrl = normaliseUrl(location.href);
+        var expectedNext = GM_getValue(NEXT_KEY, '');
+
+        // If the current page is not the URL the script intended to navigate to,
+        // the queue was interrupted (browser closed, tab reloaded manually, etc.).
+        // Ask the user whether to resume or discard.
+        if (expectedNext && normaliseUrl(expectedNext) !== currentUrl) {
+            var queue0;
+            try { queue0 = JSON.parse(GM_getValue(QUEUE_KEY, '[]')); }
+            catch (_) { queue0 = []; }
+            var remaining0 = queue0.length;
+            var total0     = parseInt(GM_getValue(TOTAL_KEY, 0), 10) || remaining0;
+
+            log('Resume prompt: expected "' + expectedNext +
+                '" but landed on "' + currentUrl + '" — ' +
+                remaining0 + ' release(s) remaining in queue.');
+
+            var resume = confirm(
+                'Bandcamp Cart Script\n\n' +
+                'A queue of ' + total0 + ' release(s) was interrupted with ' +
+                remaining0 + ' still to process.\n\n' +
+                'Resume from where it left off, or discard the queue?\n\n' +
+                'OK = Resume    Cancel = Discard'
+            );
+
+            if (!resume) {
+                clearQueueState();
+                showBanner('🗑 Queue discarded.', '#7f8c8d');
+                log('User chose to discard interrupted queue.');
+                // Fall through to Phase 2b (inject the from-here button as normal).
+            } else {
+                log('User chose to resume interrupted queue.');
+                // Continue into queue processing below — clear NEXT_KEY first.
+                GM_deleteValue(NEXT_KEY);
+                // Re-enter queue mode by falling through with the existing queue.
+                // We need to run the same logic as the normal queue-mode path,
+                // so we set a flag and drop into it.
+                runQueueMode();
+                return;
+            }
+        } else {
+            // Normal scripted navigation — clear the next-URL marker and proceed.
+            GM_deleteValue(NEXT_KEY);
+            runQueueMode();
+            return;
+        }
+    }
+
+    function runQueueMode() {
         var queue;
         try { queue = JSON.parse(GM_getValue(QUEUE_KEY, '[]')); } catch (_) { queue = []; }
+
+        // Remove the current page from the front of the queue if present.
         if (queue.length && queue[0] === normaliseUrl(location.href)) queue.shift();
         GM_setValue(QUEUE_KEY, JSON.stringify(queue));
 
@@ -730,14 +791,13 @@
         function advanceQueue() {
             if (aborted) { hideAbortButton(); return; }
             if (!queue.length) {
-                GM_deleteValue(QUEUE_KEY);
-                GM_deleteValue(ACTIVE_KEY);
-                GM_deleteValue(TOTAL_KEY);
+                clearQueueState();
                 hideAbortButton();
                 showBanner('✅ All releases processed!', '#27ae60');
                 return;
             }
             showBanner('➡ Next release… (' + queue.length + ' remaining)');
+            GM_setValue(NEXT_KEY, queue[0]);
             setTimeout(function () {
                 if (aborted) { hideAbortButton(); return; }
                 location.href = queue[0];
@@ -745,7 +805,6 @@
         }
 
         processPage(queue, advanceQueue, { idx: queueIdx, total: queueTotal });
-        return;
     }
 
     // ── Phase 2b: from-here mode ─────────────────────────────────────────────────
@@ -819,12 +878,13 @@
                     ' idx=' + idx + ' total=' + allUrls.length);
                 if (idx < 0) { idx = 0; }
 
-                var queueRest      = allUrls.slice(idx + 1);
-                var fromHereTotal  = queueRest.length + 1; // +1 for the current page
+                var queueRest     = allUrls.slice(idx + 1);
+                var fromHereTotal = queueRest.length + 1; // +1 for the current page
 
                 GM_setValue(QUEUE_KEY,  JSON.stringify(queueRest));
                 GM_setValue(ACTIVE_KEY, '1');
                 GM_setValue(TOTAL_KEY,  fromHereTotal);
+                // No NEXT_KEY here — we are already on the first page, not navigating yet.
 
                 log('Phase 2b: queued ' + queueRest.length + ' after current');
                 showBanner('▶ Processing this release + ' +
@@ -838,21 +898,20 @@
                     try { q = JSON.parse(GM_getValue(QUEUE_KEY, '[]')); }
                     catch (_) { q = []; }
                     if (!q.length) {
-                        GM_deleteValue(QUEUE_KEY);
-                        GM_deleteValue(ACTIVE_KEY);
-                        GM_deleteValue(TOTAL_KEY);
+                        clearQueueState();
                         hideAbortButton();
                         showBanner('✅ All releases processed!', '#27ae60');
                         return;
                     }
                     showBanner('➡ Next release… (' + q.length + ' remaining)');
+                    GM_setValue(NEXT_KEY, q[0]);
                     setTimeout(function () {
                         if (aborted) { hideAbortButton(); return; }
                         location.href = q[0];
                     }, 500);
                 }
 
-                // idx=1 because we are currently processing the first release
+                // idx=1 because we are currently processing the first release.
                 processPage(queueRest, advanceFromHere, { idx: 1, total: fromHereTotal });
             }
 
