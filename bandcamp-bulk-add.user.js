@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      6.0
+// @version      6.1
 // @description  Queues every digital release on a Bandcamp /music page and adds
 //               each to the cart at the correct minimum price.
 //               Requires AdGuard Popup Blocker to be disabled for bandcamp.com.
@@ -25,7 +25,7 @@
 
     const path = location.pathname.replace(/\/$/, '');
 
-    function log(msg) { console.log('[BC-Cart v6.0] ' + msg); }
+    function log(msg) { console.log('[BC-Cart v6.1] ' + msg); }
     function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
 
     function waitForElement(selector, timeoutMs) {
@@ -68,39 +68,67 @@
         if (document.getElementById('bc-cart-helper')) return;
         var script = document.createElement('script');
         script.id = 'bc-cart-helper';
-        // KEY INSIGHT v6.0:                                                      // ← KEY
-        // #downloadButtons_download has NO data-bind for visible/display.        // ← KEY
-        // Its display is set by direct JS style manipulation inside              // ← KEY
-        // validate_display_price(). We must NOT call blur() — it closes the      // ← KEY
-        // modal. Instead: set price, call validate_display_price(), then         // ← KEY
-        // directly force the container display ourselves and report the          // ← KEY
-        // checkout button's innerHTML so the userscript can click it.            // ← KEY
+        // KEY FIX v6.1:                                                          // ← FIX
+        // The Download Now button's click handler reads userPrice() which is     // ← FIX
+        // a DISPLAY STRING observable, not a number. When we write the number    // ← FIX
+        // directly via vm.userPrice(7) it bypasses tko's textInput binding      // ← FIX
+        // pipeline, so the display string stays empty and Bandcamp rejects it.   // ← FIX
+        //                                                                        // ← FIX
+        // Fix: use the native HTMLInputElement value setter (bypassing the       // ← FIX
+        // property descriptor tko wraps around it) then fire an 'input' event.  // ← FIX
+        // This makes tko's textInput binding believe the browser itself changed  // ← FIX
+        // the value, updating BOTH the display string and numeric observable     // ← FIX
+        // through the normal pipeline. Then we call validate_display_price()    // ← FIX
+        // and force the container visible as in v6.0.                           // ← FIX
         script.textContent = [
             '(function() {',
             '  window.addEventListener("bc-cart-set-price", function(e) {',
             '    var price = parseFloat(e.detail.price);',
-            '    var result = { ok: false, detail: "", checkoutBtnFound: false, freeBtnFound: false };',
+            '    var priceStr = price.toFixed(2);',
+            '    var result = { ok: false, detail: "", checkoutBtnFound: false };',
             '    try {',
             '      var input = document.querySelector("#userPrice");',
             '      if (!input) { result.detail = "no #userPrice"; window.dispatchEvent(new CustomEvent("bc-cart-price-result", { detail: result })); return; }',
             '',
-            '      // 1. Set DOM value',
-            '      input.value = price.toFixed(2);',
-            '      result.detail += "DOM=" + input.value + "; ";',
+            '      // Step A: use the NATIVE value setter to bypass tko wrapping  ',
+            '      // This is the same technique used for React controlled inputs. ',
+            '      // It makes the browser report the value change as genuine,    ',
+            '      // so tko\'s textInput binding updates its internal state.      ',
+            '      var nativeInputValueSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set;',
+            '      nativeInputValueSetter.call(input, priceStr);',
+            '      result.detail += "nativeSetter(" + priceStr + "); ";',
             '',
-            '      // 2. Write userPrice observable',
+            '      // Step B: fire input event — tko textInput binding listens    ',
+            '      // for this to sync its internal display string observable.    ',
+            '      input.dispatchEvent(new Event("input", { bubbles: true }));',
+            '      result.detail += "input event fired; ";',
+            '',
+            '      // Step C: also fire change event for any change-bound handler ',
+            '      input.dispatchEvent(new Event("change", { bubbles: true }));',
+            '      result.detail += "change event fired; ";',
+            '',
+            '      // Step D: read back userPrice observable to confirm           ',
+            '      var upAfter = null;',
             '      if (window.ko) {',
             '        var node = input;',
             '        while (node) {',
             '          try {',
             '            var ctx = window.ko.contextFor(node);',
             '            if (ctx) {',
-            '              var targets = [ctx.$data, ctx.$parent, ctx.$root];',
-            '              for (var i = 0; i < targets.length; i++) {',
-            '                var t = targets[i];',
+            '              var tgts = [ctx.$data, ctx.$parent, ctx.$root];',
+            '              for (var i = 0; i < tgts.length; i++) {',
+            '                var t = tgts[i];',
             '                if (t && typeof t.userPrice === "function") {',
-            '                  t.userPrice(price);',
-            '                  result.detail += "userPrice(" + price + "); ";',
+            '                  upAfter = t.userPrice();',
+            '                  // If textInput binding still did not update it,   ',
+            '                  // force-write it now as a last resort.            ',
+            '                  if (upAfter === null || upAfter === "" || upAfter === undefined) {',
+            '                    t.userPrice(price);',
+            '                    upAfter = t.userPrice();',
+            '                    result.detail += "force-wrote userPrice; ";',
+            '                  }',
+            '                  result.detail += "userPrice()=" + upAfter + "; ";',
+            '                  break;',
             '                }',
             '              }',
             '              break;',
@@ -110,17 +138,17 @@
             '        }',
             '      }',
             '',
-            '      // 3. Call validate_display_price()',
-            '      var validated = false;',
+            '      // Step E: call validate_display_price()                       ',
             '      if (window.ko) {',
             '        var node2 = input;',
+            '        var validated = false;',
             '        while (node2 && !validated) {',
             '          try {',
             '            var ctx2 = window.ko.contextFor(node2);',
             '            if (ctx2) {',
-            '              var targets2 = [ctx2.$data, ctx2.$parent, ctx2.$root];',
-            '              for (var j = 0; j < targets2.length; j++) {',
-            '                var t2 = targets2[j];',
+            '              var tgts2 = [ctx2.$data, ctx2.$parent, ctx2.$root];',
+            '              for (var j = 0; j < tgts2.length; j++) {',
+            '                var t2 = tgts2[j];',
             '                if (t2 && typeof t2.validate_display_price === "function") {',
             '                  t2.validate_display_price();',
             '                  validated = true;',
@@ -135,31 +163,46 @@
             '        }',
             '      }',
             '',
-            '      // 4. Check container immediately after validate                ',
+            '      // Step F: force container visible                             ',
             '      var c = document.querySelector("#downloadButtons_download");',
             '      result.detail += "container=" + (c ? c.style.display : "GONE") + "; ";',
-            '',
-            '      // 5. NO blur() — it closes the modal.                        ',
-            '      //    Instead, directly force the container visible.           ',
-            '      //    validate_display_price() has already run its checks;    ',
-            '      //    we just need the button to be clickable.                 ',
             '      if (c) {',
             '        c.style.display = "";',
-            '        c.style.visibility = "visible";',
-            '        result.detail += "forced container visible; ";',
-            '        // Check what buttons are now inside',
             '        var btn = c.querySelector("button.download-panel-checkout-button");',
             '        result.checkoutBtnFound = !!btn;',
-            '        var free = c.querySelector("a.download-panel-free-download-link");',
-            '        result.freeBtnFound = !!free;',
             '        result.containerHTML = c.innerHTML;',
             '        result.ok = true;',
+            '      }',
+            '',
+            '      // Step G: log what userPrice() returns NOW, just before click ',
+            '      if (window.ko) {',
+            '        var node3 = input;',
+            '        while (node3) {',
+            '          try {',
+            '            var ctx3 = window.ko.contextFor(node3);',
+            '            if (ctx3) {',
+            '              var tgts3 = [ctx3.$data, ctx3.$parent, ctx3.$root];',
+            '              for (var k = 0; k < tgts3.length; k++) {',
+            '                var t3 = tgts3[k];',
+            '                if (t3 && typeof t3.userPrice === "function") {',
+            '                  result.detail += "userPrice() pre-click=" + t3.userPrice() + "; ";',
+            '                  // Also log display_price if it exists             ',
+            '                  if (typeof t3.display_price === "function") result.detail += "display_price()=" + t3.display_price() + "; ";',
+            '                  if (typeof t3.price === "function") result.detail += "price()=" + t3.price() + "; ";',
+            '                  break;',
+            '                }',
+            '              }',
+            '              break;',
+            '            }',
+            '          } catch(ex) {}',
+            '          node3 = node3.parentElement;',
+            '        }',
             '      }',
             '',
             '    } catch(err) { result.error = err.toString(); }',
             '    window.dispatchEvent(new CustomEvent("bc-cart-price-result", { detail: result }));',
             '  });',
-            '  console.log("[BC-Cart page-context v6.0] helper ready.");',
+            '  console.log("[BC-Cart page-context v6.1] helper ready.");',
             '})();'
         ].join('\n');
         document.head.appendChild(script);
@@ -170,10 +213,10 @@
         return new Promise(function (resolve) {
             function onResult(e) {
                 window.removeEventListener('bc-cart-price-result', onResult);
-                // Safe summary log — avoid circular structure
                 var d = e.detail;
-                log('Page-context result: ok=' + d.ok + ' checkoutBtn=' + d.checkoutBtnFound + ' freeBtn=' + d.freeBtnFound + ' detail=' + d.detail);
+                log('Page-context result: ok=' + d.ok + ' checkoutBtn=' + d.checkoutBtnFound + ' detail=' + d.detail);
                 if (d.containerHTML) log('containerHTML: ' + d.containerHTML);
+                if (d.error) log('ERROR: ' + d.error);
                 resolve(d);
             }
             window.addEventListener('bc-cart-price-result', onResult);
@@ -202,6 +245,9 @@
                 anchors.forEach(function (a) {
                     try {
                         var url = new URL(a.href, location.origin).href;
+                        var u = new URL(url);
+                        u.search = '';
+                        url = u.href;
                         if (!seen[url]) { seen[url] = true; urls.push(url); }
                     } catch (_) {}
                 });
@@ -289,12 +335,8 @@
         var result = await setPriceViaPageContext(price);
         log('Step 7 complete.');
 
-        // Give the forced style change time to render
         await wait(300);
 
-        // Step 8: find and click the checkout button directly                   // ← KEY
-        // The container was force-shown by the page-context helper.             // ← KEY
-        // No MutationObserver needed.                                           // ← KEY
         var container = document.querySelector('#downloadButtons_download');
         if (!container) {
             log('Step 8: container not in DOM — skipping.');
@@ -305,16 +347,15 @@
 
         var checkoutBtn = container.querySelector('button.download-panel-checkout-button');
         if (checkoutBtn) {
-            log('Step 9: clicking checkout button: "' + checkoutBtn.textContent.trim() + '"');
+            log('Step 9: clicking "' + checkoutBtn.textContent.trim() + '"');
             showBanner('🛒 Adding to cart: "' + title + '"…');
             checkoutBtn.click();
             log('Step 9: done.');
         } else {
-            // Log full container HTML for diagnosis
-            log('Step 9: no checkout button. containerHTML: ' + container.innerHTML);
+            log('Step 9: no checkout button. innerHTML: ' + container.innerHTML);
             var freeLink = document.querySelector('a.download-panel-free-download-link');
             if (freeLink) {
-                log('Step 9: free download link found — clicking.');
+                log('Step 9: free download link — clicking.');
                 showBanner('📥 Free download: "' + title + '"…');
                 freeLink.click();
             } else {
