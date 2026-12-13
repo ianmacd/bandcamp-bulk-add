@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      7.68
+// @version      7.69
 // @description  Queues every digital release on a Bandcamp /music page and POSTs
 //               each directly to the Bandcamp cart API — no modal interaction
 //               except for NYP releases, where the modal is opened briefly to
@@ -19,6 +19,12 @@
 //               Free e-mail downloads (no .buyItemExtra and a "Free Download"
 //               button) are skipped: they are not sold through the cart, and
 //               data-tralbum misreports them as fixed-price.
+//               Optional price limit: if the Tampermonkey variable
+//               bc_cart_max_price (Storage tab of the script, or the menu
+//               command) is set to a number above 0, any release whose price
+//               is above it is skipped and counted. 0 (the default) means no
+//               limit. The limit is one number, compared with the price in the
+//               release's own currency (no conversion).
 //               Currency symbol resolution (in priority order):
 //                 1. DOM: bare ISO code in .buyItemExtra (e.g. "SEK")
 //                 2. DOM: leading symbol before first digit (e.g. "£9.99")
@@ -66,8 +72,8 @@
 //               navigates away mid-queue, a resume prompt is shown on the next
 //               album/track page load in that tab.
 //               A summary banner at the end shows counts of added, already
-//               owned, free e-mail downloads skipped, no digital option, and
-//               failed releases.
+//               owned, free e-mail downloads skipped, no digital option,
+//               over the price limit, and failed releases.
 //               When a run that added a release on its last page finishes
 //               normally, the side cart is brought up to date in place (see
 //               refreshSideCart); if that is not possible, the page is
@@ -200,6 +206,16 @@
 //               with sameRelease / findRelease: same path, and the same host or
 //               exactly one custom (non-bandcamp.com) host. The queue itself
 //               still holds the grid's own addresses.
+//               v7.69: optional maximum price per release. The Tampermonkey
+//               variable bc_cart_max_price (shared by all tabs; written as 0
+//               on first run so that it appears in the Storage tab; also
+//               editable from the menu) sets a limit: a release whose price is
+//               above it is skipped before the discography warning and before
+//               anything is added, and is counted as "over the price limit".
+//               0, empty or invalid means no limit (the earlier behaviour).
+//               The limit applies to "just this" as well. It is a single
+//               number, compared with the price in the release's own
+//               currency; no conversion is made.
 // @author       You
 // @match        *://*.bandcamp.com/music
 // @match        *://*.bandcamp.com/album/*
@@ -232,22 +248,24 @@
     const DISCOG_KEY    = 'bc_cart_discog_paused';
     const RELOAD_KEY    = 'bc_cart_after_reload';
 
-    // Shared by all tabs, deliberately: a setting and a cache.
+    // Shared by all tabs, deliberately: settings and a cache.
     const DELAY_KEY     = 'bc_cart_delay';
+    const MAX_PRICE_KEY = 'bc_cart_max_price';     // 0 = no limit (see getMaxPrice)
     const GRID_KEY      = 'bc_cart_grid_cache2';   // { "<music URL>": { time, urls, titles } }
     const GRID_KEY_OLD  = 'bc_cart_grid_cache';    // v7.64 and earlier: one grid only
     const DELAY_DEFAULT = 1500;
 
-    const STAT_ADDED  = 'bc_stat_added';
-    const STAT_OWNED  = 'bc_stat_owned';
-    const STAT_NODIG  = 'bc_stat_nodig';
-    const STAT_FAILED = 'bc_stat_failed';
-    const STAT_FREE   = 'bc_stat_free';
+    const STAT_ADDED     = 'bc_stat_added';
+    const STAT_OWNED     = 'bc_stat_owned';
+    const STAT_NODIG     = 'bc_stat_nodig';
+    const STAT_FAILED    = 'bc_stat_failed';
+    const STAT_FREE      = 'bc_stat_free';
+    const STAT_EXPENSIVE = 'bc_stat_expensive';
 
     const RUN_KEYS = [
         QUEUE_KEY, ACTIVE_KEY, TOTAL_KEY, NEXT_KEY, CARTCOUNT_KEY, SUBTOTAL_KEY,
         DISCOG_KEY, RELOAD_KEY,
-        STAT_ADDED, STAT_OWNED, STAT_NODIG, STAT_FAILED, STAT_FREE,
+        STAT_ADDED, STAT_OWNED, STAT_NODIG, STAT_FAILED, STAT_FREE, STAT_EXPENSIVE,
     ];
 
     const AMBER = '#d68910';
@@ -297,10 +315,31 @@
         return (!isNaN(v) && v >= 200) ? v : DELAY_DEFAULT;
     }
 
+    // ── Maximum price (v7.69) ────────────────────────────────────────────────────
+    //
+    // The Tampermonkey variable bc_cart_max_price is a number: releases priced
+    // above it are skipped. 0 (or anything that is not a number above 0)
+    // means "no limit". It is read afresh for every release, so a change made
+    // in the Storage tab takes effect on the next release of a run in progress.
+    // It is a single figure for all currencies and is compared with the
+    // release's price in that release's own currency.
+
+    function getMaxPrice() {
+        var raw = GM_getValue(MAX_PRICE_KEY, 0);
+        var v = parseFloat(String(raw).replace(',', '.'));
+        return (!isNaN(v) && v > 0) ? v : 0;
+    }
+
+    // Write the default once, so that the variable is listed in the script's
+    // Storage tab (Tampermonkey shows only values that have been saved).
+    try {
+        if (GM_getValue(MAX_PRICE_KEY, null) === null) GM_setValue(MAX_PRICE_KEY, 0);
+    } catch (_) {}
+
     // ── Logging ──────────────────────────────────────────────────────────────────
 
     function log(msg) {
-        console.log('[BC-Cart v7.68] ' + msg);
+        console.log('[BC-Cart v7.69] ' + msg);
         // Remember why the in-place side-cart update failed (shown after a
         // fallback reload).
         var m = /^(?:updateSideCartInPlace: |refreshSideCart: the in-place update threw: )(.*)$/.exec(msg);
@@ -358,11 +397,12 @@
     }
 
     function resetStats() {
-        stSet(STAT_ADDED,  0);
-        stSet(STAT_OWNED,  0);
-        stSet(STAT_NODIG,  0);
-        stSet(STAT_FAILED, 0);
-        stSet(STAT_FREE,   0);
+        stSet(STAT_ADDED,     0);
+        stSet(STAT_OWNED,     0);
+        stSet(STAT_NODIG,     0);
+        stSet(STAT_FAILED,    0);
+        stSet(STAT_FREE,      0);
+        stSet(STAT_EXPENSIVE, 0);
         stDel(DISCOG_KEY);
     }
 
@@ -372,21 +412,23 @@
     }
 
     function buildSummary() {
-        var added  = getStat(STAT_ADDED);
-        var owned  = getStat(STAT_OWNED);
-        var free   = getStat(STAT_FREE);
-        var nodig  = getStat(STAT_NODIG);
-        var failed = getStat(STAT_FAILED);
-        var parts  = [];
+        var added     = getStat(STAT_ADDED);
+        var owned     = getStat(STAT_OWNED);
+        var free      = getStat(STAT_FREE);
+        var nodig     = getStat(STAT_NODIG);
+        var expensive = getStat(STAT_EXPENSIVE);
+        var failed    = getStat(STAT_FAILED);
+        var parts     = [];
         parts.push(added + ' added');
-        if (owned)  parts.push(owned  + ' already owned');
-        if (free)   parts.push(free   + ' free e-mail download(s) skipped');
-        if (nodig)  parts.push(nodig  + ' no digital option');
-        if (failed) parts.push(failed + ' failed');
+        if (owned)     parts.push(owned     + ' already owned');
+        if (free)      parts.push(free      + ' free e-mail download(s) skipped');
+        if (nodig)     parts.push(nodig     + ' no digital option');
+        if (expensive) parts.push(expensive + ' over the price limit');
+        if (failed)    parts.push(failed    + ' failed');
         return parts.join(', ');
     }
 
-    // ── Delay menu command ───────────────────────────────────────────────────────
+    // ── Menu commands: delay and maximum price ───────────────────────────────────
 
     (function registerDelayMenu() {
         var current = parseInt(GM_getValue(DELAY_KEY, DELAY_DEFAULT), 10);
@@ -408,6 +450,37 @@
                 GM_setValue(DELAY_KEY, val);
                 log('Delay set to: ' + val + ' ms');
                 alert('Delay set to ' + val + ' ms.\nReload the page for the new label to appear in the menu.');
+            }
+        );
+    })();
+
+    (function registerMaxPriceMenu() {
+        var current = getMaxPrice();
+        GM_registerMenuCommand(
+            '💰 Maximum price per release: ' + (current > 0 ? current : 'no limit') +
+            ' (click to change)',
+            function () {
+                var cur = getMaxPrice();
+                var input = prompt(
+                    'Maximum price per release. A release priced above this ' +
+                    'figure is skipped.\n' +
+                    'Enter 0 for no limit.\n\n' +
+                    'The figure is compared with the price in the release\'s own ' +
+                    'currency; no conversion is made, and it is the same for ' +
+                    'every currency.\n' +
+                    'Current: ' + (cur > 0 ? cur : '0 (no limit)'),
+                    String(cur)
+                );
+                if (input === null) return;
+                var val = parseFloat(input.trim().replace(',', '.'));
+                if (isNaN(val) || val < 0) {
+                    alert('Not a valid amount. The limit has not been changed.');
+                    return;
+                }
+                GM_setValue(MAX_PRICE_KEY, val);
+                log('Maximum price set to: ' + val + (val > 0 ? '' : ' (no limit)'));
+                alert('Maximum price set to ' + (val > 0 ? val : '0 (no limit)') +
+                      '.\nReload the page for the new value to appear in the menu.');
             }
         );
     })();
@@ -2249,6 +2322,24 @@
             log('Step 4: modal minimum = ' + tb.minPrice + ' ' + displayCurrency);
         }
 
+        // Maximum price (v7.69). The price is now known, for every kind of
+        // release. A limit of 0 means none. The comparison is made in whole
+        // hundredths, so that a price equal to the limit is never skipped
+        // because of floating-point noise. This comes before the discography
+        // warning (and its pause), so that a skipped release triggers neither,
+        // and before anything is sent to the cart.
+        var maxPrice = getMaxPrice();
+        if (maxPrice > 0 && Math.round(tb.minPrice * 100) > Math.round(maxPrice * 100)) {
+            incStat(STAT_EXPENSIVE);
+            log('Step 4b: price ' + tb.minPrice.toFixed(2) + ' is above the limit ' +
+                maxPrice.toFixed(2) + ' (currency ' + (tb.currency || '?') + ') — skipping');
+            showBanner('💸 Over the price limit: "' + tb.title + '" costs ' +
+                       displayCurrency + tb.minPrice.toFixed(2) + ' (limit ' +
+                       maxPrice.toFixed(2) + ') — skipping.', '#7f8c8d');
+            if (advance) setTimeout(advance, getDelay());
+            return;
+        }
+
         if (aborted) { hideAbortButton(); return; }
 
         // Full-discography warning (and, on the first such page of a run, a
@@ -2768,6 +2859,9 @@
                 setRowStatus('🎁 Free e-mail download — not added to the cart.');
             } else if (getStat(STAT_NODIG)) {
                 setRowStatus('ℹ️ No digital option — nothing was added.');
+            } else if (getStat(STAT_EXPENSIVE)) {
+                setRowStatus('💸 Skipped — the price exceeds the limit (' +
+                             getMaxPrice().toFixed(2) + ').');
             } else {
                 setRowStatus('⚠️ Not added — see the message at the foot of the page.');
             }
