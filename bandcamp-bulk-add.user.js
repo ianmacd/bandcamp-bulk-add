@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      7.62
+// @version      7.63
 // @description  Queues every digital release on a Bandcamp /music page and POSTs
 //               each directly to the Bandcamp cart API — no modal interaction
 //               except for NYP releases, where the modal is opened briefly to
@@ -61,8 +61,9 @@
 //               When a run that added a release on its last page finishes
 //               normally, the side cart is brought up to date in place (see
 //               refreshSideCart); if that is not possible, the page is
-//               reloaded once instead, and the final banner and the status
-//               line are carried over to the reloaded page.
+//               reloaded once instead, and the final banner (with the reason
+//               for the reload) and the status line are carried over to the
+//               reloaded page.
 //               An "Empty cart" <a> element with classes buttonLink notSkinnable
 //               is injected into #sidecarFooter above the checkout button.
 //               Using an <a> (same element type as #sidecartCheckout) ensures
@@ -139,6 +140,12 @@
 //               The "Empty cart" button now also appears when the first item
 //               is added in place (its visibility check watches the whole
 //               side cart).
+//               v7.63: the in-place update failed on "$" prices, because the
+//               symbol is shared by several currencies and the ISO code had
+//               been discarded. The bare ISO code is now read from the price
+//               block (readDomIso); an ambiguous symbol is resolved with the
+//               cart reply's currency; and a fallback reload is now reported
+//               in the banner, with the reason, which survives the reload.
 // @author       You
 // @match        *://*.bandcamp.com/music
 // @match        *://*.bandcamp.com/album/*
@@ -204,6 +211,10 @@
     // added nothing. Set in processPage.
     var lastAdd = null;
 
+    // Why the last in-place side-cart update failed (set by log(); shown in the
+    // banner after a fallback reload).
+    var lastSideCartNote = '';
+
     // ── Delay helper ─────────────────────────────────────────────────────────────
 
     function getDelay() {
@@ -213,7 +224,13 @@
 
     // ── Logging ──────────────────────────────────────────────────────────────────
 
-    function log(msg) { console.log('[BC-Cart v7.62] ' + msg); }
+    function log(msg) {
+        console.log('[BC-Cart v7.63] ' + msg);
+        // Remember why the in-place side-cart update failed (shown after a
+        // fallback reload).
+        var m = /^(?:updateSideCartInPlace: |refreshSideCart: the in-place update threw: )(.*)$/.exec(msg);
+        if (m) lastSideCartNote = m[1].substring(0, 160);
+    }
     function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
 
     // ── Stat helpers ─────────────────────────────────────────────────────────────
@@ -345,10 +362,11 @@
     //
     // If anything is missing or throws, refreshSideCart falls back to
     // reloadToRefreshCart: a reload discards everything on screen, so the
-    // banner (text and colour) and the status line under the buy links are
-    // saved first and put back by takeReloadRestore() on the reloaded page.
-    // The saved copy is used only for the same URL, within RELOAD_MAX_AGE_MS,
-    // and is deleted as soon as it is read.
+    // banner (text and colour, with the reason for the reload appended) and the
+    // status line under the buy links are saved first and put back by
+    // takeReloadRestore() on the reloaded page. The saved copy is used only for
+    // the same URL, within RELOAD_MAX_AGE_MS, and is deleted as soon as it is
+    // read.
 
     // The page's own window (Bandcamp's globals such as Sidecart live there).
     function pageWin() {
@@ -357,16 +375,23 @@
 
     // The ISO code of the currency in which the item is priced. Bandcamp's
     // side-cart row template needs it (CurrencyData.info is keyed by it).
-    // Sources, in order: the code in the modal's price text ("€0.50 EUR"),
-    // data-tralbum, the page's TralbumData, and finally a symbol that matches
-    // exactly one entry of CurrencyData. Returns '' when none is usable.
-    function resolveItemIso(tb, modalIso, symbol) {
+    // Sources, in order: the code in the modal's price text ("€0.50 EUR"), the
+    // bare code in the price block (domIso), data-tralbum, the page's
+    // TralbumData, and finally a symbol that matches exactly one entry of
+    // CurrencyData — or, when the symbol is shared by several currencies (as
+    // "$" is), the cart reply's own currency if it is one of them.
+    // Returns '' when none is usable.
+    function resolveItemIso(tb, modalIso, symbol, domIso, cartCurrency) {
         var W    = pageWin();
         var info = W.CurrencyData && W.CurrencyData.info;
-        if (!info) return '';
+        if (!info) {
+            log('resolveItemIso: CurrencyData.info is not available on the page');
+            return '';
+        }
         var td = W.TralbumData;
         var candidates = [
             modalIso,
+            domIso,
             tb.currency,
             td && td.currency,
             td && td.current && td.current.currency,
@@ -376,12 +401,23 @@
             var hits = Object.keys(info).filter(function (k) {
                 return info[k] && info[k].prefix === sym;
             });
-            if (hits.length === 1) candidates.push(hits[0]);
+            if (hits.length === 1) {
+                candidates.push(hits[0]);
+            } else if (hits.length > 1 && hits.indexOf(cartCurrency) >= 0) {
+                // "$" is shared by several currencies: take the cart's own,
+                // if it is one of them.
+                candidates.push(cartCurrency);
+            }
         }
         for (var i = 0; i < candidates.length; i++) {
             var c = candidates[i];
-            if (typeof c === 'string' && /^[A-Z]{3}$/.test(c) && info[c]) return c;
+            if (typeof c === 'string' && /^[A-Z]{3}$/.test(c) && info[c]) {
+                log('resolveItemIso: using "' + c + '" (candidate ' + i + ')');
+                return c;
+            }
         }
+        log('resolveItemIso: no usable code; candidates=' + JSON.stringify(candidates) +
+            ' symbol="' + sym + '"');
         return '';
     }
 
@@ -500,7 +536,10 @@
             GM_setValue(RELOAD_KEY, JSON.stringify({
                 url:    normaliseUrl(location.href),
                 time:   Date.now(),
-                msg:    banner ? banner.textContent : '',
+                msg:    (banner ? banner.textContent : '') +
+                        (lastSideCartNote
+                            ? ' (Side cart refreshed by reloading: ' + lastSideCartNote + ')'
+                            : ' (Side cart refreshed by reloading the page.)'),
                 colour: banner ? banner.style.background : '',
                 row:    rowText || '',
             }));
@@ -1001,6 +1040,16 @@
             }
         }
         log('readDomPriceSymbol: no symbol found in DOM');
+        return '';
+    }
+
+    // The bare ISO code shown in the price block (e.g. "USD"), or ''.
+    function readDomIso(digitalItem) {
+        var els = Array.from(digitalItem.querySelectorAll('.buyItemExtra'));
+        for (var i = 0; i < els.length; i++) {
+            var t = els[i].textContent.trim();
+            if (/^[A-Z]{3}$/.test(t) && !AUDIO_FORMAT_WORDS[t]) return t;
+        }
         return '';
     }
 
@@ -1942,7 +1991,9 @@
             lastAdd = {
                 tb:     tb,
                 result: result,
-                iso:    resolveItemIso(tb, modalIso || result.cartCurrency, displayCurrency),
+                iso:    resolveItemIso(tb, modalIso || result.cartCurrency, displayCurrency,
+                                       readDomIso(digitalItem),
+                                       result.parsed && result.parsed.currency),
             };
             log('Step 5: item currency code for the side cart = "' + lastAdd.iso + '"');
             showBanner('✅ Added' + progressStr + ': "' + tb.title + '" at ' +
