@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      7.77
+// @version      7.78
 // @description  Queues every digital release on a Bandcamp /music page and POSTs
 //               each directly to the Bandcamp cart API — no modal interaction
 //               except for NYP releases, where the modal is opened briefly to
@@ -30,15 +30,17 @@
 //               currency is skipped and counted: only prices below the limit
 //               are added. A currency with no entry (or an unknown currency)
 //               has no limit. No conversion is made. (v7.77: when a discount
-//               code is applied, the discounted price is the one compared.)
+//               code applies, the discounted price is the one compared.)
 //               Optional discount codes, one per artist or label subdomain: the
 //               Tampermonkey variable bc_cart_discount_codes (Storage tab, or
 //               the menu command) is an object such as {"affin":"2026"}. For
 //               each release the code for the release's own host is tried
 //               first, then the code for the page's label (its "back to / more
-//               from" link). Such a release is added through Bandcamp's own buy
-//               dialog (code entered, "apply", "Add to cart"), not by direct
-//               POST. See "Discount codes" below.
+//               from" link). Bandcamp is asked whether the code is valid
+//               (POST /lookup_discount_cb); if it is, the release is added by
+//               the same direct POST, carrying the code's discount_id and
+//               discount_type and the discounted price. The buy dialog is not
+//               used. See "Discount codes" below.
 //               Currency symbol resolution (in priority order):
 //                 1. DOM: bare ISO code in .buyItemExtra (e.g. "SEK")
 //                 2. DOM: leading symbol before first digit (e.g. "£9.99")
@@ -289,24 +291,24 @@
 //               (shared by all tabs, written as {} on first run; also editable
 //               from the menu, as "affin=2026, otherartist=SPRING") holds one
 //               code per artist or label subdomain, until the user removes it.
-//               Discount codes: for each release, the code for the release's
-//               own host is tried first ("joachimspieth"), then the code for the
-//               page's label, taken from its back-link ("affin"); a code that
-//               Bandcamp rejects falls through to the next. The code is applied
-//               through Bandcamp's own buy dialog, whose markup was observed:
-//               #discountInput, an "apply" link (a.apply) and an "Add to cart"
-//               button; Bandcamp checks the code with its own request, whose
-//               reply was observed as {ok, discount_id, discount_type, price}.
-//               The direct POST is not used for such releases, because it is
-//               not known how it would carry a code. The price limit is compared
-//               with the discounted price: from that reply (read by
-//               installDiscountSniffer), else from the price shown in the
-//               dialog if it has fallen, else the list price. After a dialog
-//               add Bandcamp's own code has updated the side cart and the cart's
-//               sequence number, so the cart tracking is restarted from the next
-//               direct add. If every code is refused, the release is counted as
-//               failed and not added, unless ADD_AT_FULL_PRICE_IF_CODE_FAILS is
-//               set to true.
+//               For each release the code for the release's own host is tried
+//               first ("joachimspieth"), then the code for the page's label,
+//               taken from its back-link ("affin"). The price limit is compared
+//               with the discounted price. The code list is read afresh for
+//               every release, so it can be edited during a run.
+//               v7.78: discount codes no longer use the buy dialog (which was
+//               slow, flickered, and had to be driven through its markup).
+//               Bandcamp's own code check, POST /lookup_discount_cb (reply
+//               {ok, discount_id, discount_type, price}), is called directly,
+//               and the release is added by the usual req=add, which carries
+//               discount_id, discount_type and the discounted unit_price (as
+//               observed in the request the dialog itself sends). A code that is
+//               refused, or a failed check, leaves the release to be added at
+//               the full price, unless ADD_AT_FULL_PRICE_IF_CODE_FAILS is false
+//               (then it counts as failed). The diagnostic logging added while
+//               this was worked out has been removed. If the item's currency is
+//               the cart's, a cart total that rises by more than the discounted
+//               price is reported in the banner.
 // @author       You
 // @match        *://*.bandcamp.com/music
 // @match        *://*.bandcamp.com/album/*
@@ -350,11 +352,15 @@
     const GRID_KEY_OLD  = 'bc_cart_grid_cache';    // v7.64 and earlier: one grid only
     const DELAY_DEFAULT = 1500;
 
-    // What to do with a release for which a discount code is set but every
-    // code was refused by Bandcamp (expired, not valid for this release, or no
-    // code field in the dialog). false: count it as failed and add nothing.
-    // true: add it at the full price through the direct request. (v7.77)
-    const ADD_AT_FULL_PRICE_IF_CODE_FAILS = false;
+    // What to do with a release for which a discount code is set but no code
+    // was accepted by Bandcamp (expired, not valid for this release, or the
+    // check failed). true: add it at the full price. false: count it as failed
+    // and add nothing. (v7.77)
+    const ADD_AT_FULL_PRICE_IF_CODE_FAILS = true;
+
+    // Your country, as Bandcamp's own pages send it: "country_code" in the code
+    // check and "ip_country_code" in a discounted add. '' leaves it out. (v7.78)
+    const IP_COUNTRY_CODE = 'IM';
 
     const STAT_ADDED     = 'bc_stat_added';
     const STAT_OWNED     = 'bc_stat_owned';
@@ -399,8 +405,7 @@
 
     // What this page added to the cart, kept so that the side cart can be
     // updated when the run ends here: { tb, result, iso }. Null when this page
-    // added nothing (or added through the buy dialog, in which case Bandcamp
-    // updated the side cart itself). Set in processPage.
+    // added nothing. Set in processPage.
     var lastAdd = null;
 
     // Set when this page's release was skipped for being at or over its
@@ -410,10 +415,6 @@
     // Why the last in-place side-cart update failed (set by log(); shown in the
     // banner after a fallback reload).
     var lastSideCartNote = '';
-
-    // The newest reply to Bandcamp's own discount-code check, as seen by
-    // installDiscountSniffer: { time, url, ok, price, discountId, discountType }.
-    var lastDiscountReply = null;
 
     // The v7.64 grid cache held a single grid under another key; drop it.
     try { GM_deleteValue(GRID_KEY_OLD); } catch (_) {}
@@ -566,7 +567,7 @@
     // ── Logging ──────────────────────────────────────────────────────────────────
 
     function log(msg) {
-        console.log('[BC-Cart v7.77] ' + msg);
+        console.log('[BC-Cart v7.78] ' + msg);
         // Remember why the in-place side-cart update failed (shown after a
         // fallback reload).
         var m = /^(?:updateSideCartInPlace: |refreshSideCart: the in-place update threw: )(.*)$/.exec(msg);
@@ -925,7 +926,7 @@
                 item_title2:   null,
                 band_id:       tb.bandId,
                 artist_name:   tb.artist,
-                unit_price:    tb.minPrice,
+                unit_price:    tb.minPrice,     // the discounted price, for a discounted add
                 currency:      add.iso,
                 quantity:      1,
                 option_id:     null,
@@ -965,9 +966,8 @@
     // Called when a run ends normally on this page.
     function refreshSideCart(rowText) {
         if (!lastAdd) {
-            log('refreshSideCart: nothing was added on this page by direct request; the ' +
-                'side cart is current (loaded with the page, or updated by Bandcamp\'s ' +
-                'own dialog)');
+            log('refreshSideCart: nothing was added on this page; the side cart is ' +
+                'current (it was loaded with the page)');
             return;
         }
         var done = false;
@@ -2060,293 +2060,74 @@
         return { minPrice: minPrice, displayCurrency: displayCurrency, iso: iso };
     }
 
-    // ── Adding through the buy dialog, with a discount code (v7.77) ──────────────
+    // ── Discount codes: Bandcamp's own code check (v7.78) ────────────────────────
     //
-    // Observed markup of the buy dialog (div.ui-dialog.nu-dialog), discount part:
+    // The buy dialog checks a code with
     //
-    //   #discount-code-entry   shown while state() == 'editing':
-    //       <input id="discountInput" …> <a class="apply" …>apply</a>
-    //   .discount-verified     (the one that is not .subscriber-discount) shown
-    //       when state() == 'verified'; has class "error" if verifyError is set;
-    //       holds <a class="change">
-    //   #discountInput_alert   the error text (text: verifyError)
+    //   POST /lookup_discount_cb   item=<type letter><item id>&code=<code>&country_code=<country>
     //
-    // and, further down, <div class="cart-button-wrapper"><button type="button">
-    // Add to cart</button></div>. Bandcamp checks a code with its own request,
-    // whose reply was observed as
+    // and the reply was observed as
     //   {ok: true, discount_id: 3066283702, discount_type: 'c', price: 2.09, pinned: false}
-    // (price = the discounted price, in the item's currency).
-    //
-    // The flow: open the dialog, then for each candidate code type it, click
-    // "apply" and wait for Bandcamp's verdict (the reply, if the sniffer can
-    // see it, otherwise the markup). The first accepted code wins; the dialog
-    // is left open and the discounted price is returned, so that the price
-    // limit can be applied before anything is added (see processPage). Then
-    // addViaDialog clicks "Add to cart", and Bandcamp's own code does the
-    // discounting, the add and the side-cart update. Nothing is ever added at
-    // the undiscounted price by this path: a failure closes the dialog and is
-    // reported.
+    // (price = the discounted price, in the item's currency). Its "Add to cart"
+    // then sends the usual req=add with unit_price set to that price and
+    // discount_id / discount_type filled in (see addToCart). No dialog is
+    // needed: lookupDiscount asks the same question, and the add follows.
 
-    // Notes the reply to Bandcamp's own code check. A reply counts if the
-    // request's address mentions "discount" or if the reply has a top-level
-    // discount_id (cart replies carry discount_id only inside their items).
-    function noteDiscountReply(text, url) {
-        if (typeof text !== 'string' || !text || text.length > 5000) return;
-        var byUrl = /discount/i.test(url || '');
-        if (!byUrl && text.indexOf('discount_id') < 0) return;
-        var o;
-        try { o = JSON.parse(text); } catch (_) { return; }
-        if (!o || typeof o !== 'object' || Array.isArray(o)) return;
-        if (!byUrl && o.discount_id === undefined) return;
-        var p = parseFloat(o.price);
-        lastDiscountReply = {
-            time:         Date.now(),
-            url:          url || '',
-            ok:           o.ok === true,
-            price:        isNaN(p) ? null : p,
-            discountId:   o.discount_id,
-            discountType: o.discount_type,
-        };
-        log('discount: Bandcamp\'s reply seen (' + (url || 'unknown address') + '): ' +
-            text.substring(0, 300));
-    }
-
-    // A listener on every XMLHttpRequest of the page (Bandcamp's own check was
-    // seen to be an XHR). It only reads replies; nothing is changed. If the
-    // page's prototype cannot be patched from here, the markup is used instead.
-    function installDiscountSniffer() {
-        try {
-            var proto = pageWin().XMLHttpRequest && pageWin().XMLHttpRequest.prototype;
-            if (!proto || proto.__bcDiscountSniffer) return;
-            var origOpen = proto.open, origSend = proto.send;
-            proto.open = function (method, url) {
-                try { this.__bcUrl = String(url); } catch (_) {}
-                return origOpen.apply(this, arguments);
-            };
-            proto.send = function () {
-                var xhr = this;
-                try {
-                    xhr.addEventListener('load', function () {
-                        try { noteDiscountReply(xhr.responseText, xhr.__bcUrl); } catch (_) {}
-                    });
-                } catch (_) {}
-                return origSend.apply(this, arguments);
-            };
-            proto.__bcDiscountSniffer = true;
-            log('discount: reply sniffer installed');
-        } catch (e) {
-            log('discount: the reply sniffer could not be installed: ' + e);
-        }
-    }
-
-    function parseAmount(text) {
-        var m = String(text || '').match(/\d[\d.,]*/);
-        if (!m) return null;
-        var s = m[0], lastComma = s.lastIndexOf(','), lastDot = s.lastIndexOf('.');
-        if (lastComma > lastDot && /,\d{1,2}$/.test(s)) {
-            s = s.replace(/\./g, '').replace(',', '.');
-        } else {
-            s = s.replace(/,/g, '');
-        }
-        var v = parseFloat(s);
-        return isNaN(v) ? null : v;
-    }
-
-    // The price quoted in the dialog's summary ("(€2.99 or more)"), or null.
-    function readDialogPrice(root) {
-        var el = root && root.querySelector('.nyp-summary-price');
-        return el ? parseAmount(el.textContent) : null;
-    }
-
-    // Puts a code into the field: through the Knockout observable (as the
-    // field's own binding does) and as real input events.
-    function setDiscountInput(input, code) {
-        try {
-            var K  = (typeof ko !== 'undefined') ? ko : pageWin().ko;
-            var vm = K && K.dataFor(input);
-            if (vm && typeof vm.rawEntryText === 'function') vm.rawEntryText(code);
-        } catch (e) { log('discount: rawEntryText could not be set: ' + e); }
-        input.focus();
-        input.value = code;
-        input.dispatchEvent(new Event('input',  { bubbles: true }));
-        input.dispatchEvent(new Event('change', { bubbles: true }));
-    }
-
-    // Enters one code and waits for Bandcamp's verdict. { ok, reason }.
-    async function tryDiscountCode(root, input, code) {
-        lastDiscountReply = null;
-        setDiscountInput(input, code);
-
-        var apply = root.querySelector('#discount-code-entry a.apply');
-        if (apply) {
-            apply.click();
-        } else {
-            log('discount: no "apply" link found; leaving the field instead');
-            input.blur();
-        }
-
-        for (var i = 0; i < 80; i++) {          // up to 8 s
-            await wait(100);
-            if (lastDiscountReply) {
-                if (lastDiscountReply.ok) return { ok: true };
-                break;                          // refused: read the reason below
-            }
-            if (i < 4) continue;                // too early to trust the markup
-            var verified = root.querySelector('.discount-verified:not(.subscriber-discount)');
-            var alertEl  = root.querySelector('#discountInput_alert');
-            var alertTxt = alertEl ? alertEl.textContent.replace(/\s+/g, ' ').trim() : '';
-            if (alertTxt) return { ok: false, reason: alertTxt };
-            if (verified && isShown(verified) && !verified.classList.contains('error')) {
-                return { ok: true };
-            }
-        }
-
-        var el  = root.querySelector('#discountInput_alert');
-        var txt = el ? el.textContent.replace(/\s+/g, ' ').trim() : '';
-        if (lastDiscountReply && !lastDiscountReply.ok) {
-            return { ok: false, reason: txt || 'Bandcamp refused it' };
-        }
-        return { ok: false, reason: txt || 'no answer from Bandcamp within 8 s' };
-    }
-
-    // After a refused code: back to the entry field for the next one.
-    async function backToDiscountEntry(root, input) {
-        var change = root.querySelector('.discount-verified:not(.subscriber-discount) a.change');
-        if (change && !isShown(input)) change.click();
-        for (var i = 0; i < 20; i++) {
-            if (isShown(input)) { input.value = ''; return true; }
-            await wait(100);
-        }
-        return isShown(input);
-    }
-
-    // Opens the buy dialog and applies the first accepted code of candidates.
-    // Resolves { ok:true, input, root, digitalItem, key, code, why, price,
-    // priceSource } with the dialog left open (price is null if it could not be
-    // learnt), or { ok:false, reason } with the dialog closed.
-    async function openAndApplyDiscount(digitalItem, candidates) {
-        var buyBtn = digitalItem.querySelector('button');
-        if (!buyBtn) return { ok: false, reason: 'there is no buy button' };
-        log('discount: opening the buy dialog…');
-        buyBtn.click();
-
-        var input = null, userPrice = null;
-        for (var i = 0; i < 50; i++) {
-            await wait(100);
-            input     = document.querySelector('#discountInput');
-            userPrice = document.querySelector('#userPrice');
-            if (input && isShown(input)) break;
-            input = null;
-            // The dialog is up but has no code field (it appears a moment
-            // after the price field, if at all): stop waiting after 2.5 s.
-            if (i >= 25 && userPrice && isShown(userPrice)) break;
-        }
-        if (!input) {
-            var open = userPrice && isShown(userPrice) ? userPrice : null;
-            if (open) await closeBuyModal(open, digitalItem);
-            return { ok: false, reason: open
-                ? 'the buy dialog has no discount code field'
-                : 'the buy dialog did not open' };
-        }
-        await wait(200);
-
-        var root = input.closest('.ui-dialog') || findModalRoot(input, digitalItem);
-        var priceBefore = readDialogPrice(root);
-        log('discount: dialog open; price quoted in it before the code: ' + priceBefore);
-
-        var failures = [];
-        for (var c = 0; c < candidates.length; c++) {
-            var cand = candidates[c];
-            log('discount: trying the code for "' + cand.key + '" (' + cand.why + ')');
-            var r = await tryDiscountCode(root, input, cand.code);
-
-            if (r.ok) {
-                // The discounted price: Bandcamp's reply, else the dialog.
-                for (var k = 0; k < 10 && !lastDiscountReply; k++) await wait(100);
-                var price = null, source = '';
-                if (lastDiscountReply && lastDiscountReply.ok && lastDiscountReply.price != null) {
-                    price = lastDiscountReply.price;
-                    source = 'Bandcamp\'s reply';
-                } else {
-                    await wait(300);
-                    var shown = readDialogPrice(root);
-                    if (shown != null && priceBefore != null && shown < priceBefore - 0.004) {
-                        price = shown;
-                        source = 'the dialog';
+    // Asks Bandcamp whether one code is valid for this release. Resolves
+    // { id, type, price, code }, or null if it is refused or the check fails.
+    function lookupDiscount(tb, code) {
+        return new Promise(function (resolve) {
+            var body = 'item=' + encodeURIComponent(itemTypeCode(tb.itemType) + tb.itemId) +
+                       '&code=' + encodeURIComponent(code) +
+                       (IP_COUNTRY_CODE ? '&country_code=' + encodeURIComponent(IP_COUNTRY_CODE) : '');
+            log('discount: POST /lookup_discount_cb: ' + body);
+            GM_xmlhttpRequest({
+                method:  'POST',
+                url:     location.origin + '/lookup_discount_cb',
+                timeout: 15000,
+                headers: {
+                    'Content-Type':     'application/x-www-form-urlencoded',
+                    'X-Requested-With': 'XMLHttpRequest',
+                    'Accept':           'application/json, text/javascript, */*; q=0.01',
+                    'Referer':          location.href,
+                },
+                data: body,
+                onload: function (resp) {
+                    var j = null;
+                    try { j = JSON.parse(resp.responseText); } catch (_) {}
+                    var price = j ? parseFloat(j.price) : NaN;
+                    if (resp.status >= 200 && resp.status < 300 && j && j.ok === true &&
+                        j.discount_id != null && isFinite(price) && price > 0) {
+                        log('discount: code "' + code + '" accepted: discount_id ' + j.discount_id +
+                            ', type ' + j.discount_type + ', price ' + price.toFixed(2));
+                        resolve({ id: j.discount_id, type: j.discount_type, price: price, code: code });
+                        return;
                     }
-                }
-                log('discount: code for "' + cand.key + '" accepted; discounted price ' +
-                    (price == null ? 'not known' : price + ' (from ' + source + ')'));
-                return {
-                    ok: true, input: input, root: root, digitalItem: digitalItem,
-                    key: cand.key, code: cand.code, why: cand.why,
-                    price: price, priceSource: source,
-                };
-            }
-
-            failures.push('"' + cand.code + '" (' + cand.key + '): ' + r.reason);
-            log('discount: code for "' + cand.key + '" refused: ' + r.reason);
-            if (c < candidates.length - 1 && !(await backToDiscountEntry(root, input))) {
-                failures.push('could not return to the code field');
-                break;
-            }
-        }
-
-        await closeBuyModal(input, digitalItem);
-        return { ok: false, reason: 'the discount code was not accepted — ' + failures.join('; ') };
+                    log('discount: code "' + code + '" not usable (HTTP ' + resp.status + '): ' +
+                        String(resp.responseText).substring(0, 300));
+                    resolve(null);
+                },
+                onerror:   function () { log('discount: network error checking "' + code + '"'); resolve(null); },
+                ontimeout: function () { log('discount: timeout checking "' + code + '"');       resolve(null); },
+            });
+        });
     }
 
-    // Clicks the dialog's "Add to cart" and waits until the side cart shows the
-    // new row. Resolves { ok:true, viaDialog:true } or { ok:false, reason }.
-    // The dialog is closed on failure.
-    async function addViaDialog(session) {
-        var sc    = pageWin().Sidecart;
-        var rows  = function () { return document.querySelectorAll('div[id^="sidecart_item_"]').length; };
-        var count = function () {
-            return Math.max(rows(), (sc && Array.isArray(sc.cart_items)) ? sc.cart_items.length : 0);
-        };
-        var input = session.input;
-        var before = count();
-
-        async function fail(reason) {
-            log('addViaDialog: ' + reason + '. Dialog text: "' +
-                session.root.textContent.replace(/\s+/g, ' ').trim().substring(0, 300) + '"');
-            if (isShown(input)) await closeBuyModal(input, session.digitalItem);
-            return { ok: false, reason: reason };
+    // Tries the candidates in order (release host first, then label host).
+    // Resolves the first accepted code, as lookupDiscount does, with the
+    // candidate's key and kind added, or null if none is accepted.
+    async function resolveDiscount(tb, candidates) {
+        for (var i = 0; i < candidates.length; i++) {
+            log('discount: trying the code for "' + candidates[i].key + '" (' + candidates[i].why + ')');
+            var d = await lookupDiscount(tb, candidates[i].code);
+            if (d) {
+                d.key = candidates[i].key;
+                d.why = candidates[i].why;
+                return d;
+            }
         }
-
-        var buttons = Array.from(session.root.querySelectorAll('button')).filter(isShown);
-        var addBtn  = buttons.find(function (b) { return /^\s*add to cart\s*$/i.test(b.textContent); });
-        if (!addBtn) {
-            log('addViaDialog: buttons shown: ' + JSON.stringify(buttons.map(function (b) {
-                return b.textContent.replace(/\s+/g, ' ').trim().substring(0, 40);
-            })));
-            return fail('the dialog has no "Add to cart" button');
-        }
-
-        log('addViaDialog: clicking "Add to cart" (side cart rows: ' + before + ')');
-        addBtn.click();
-
-        var added = false;
-        for (var j = 0; j < 48 && !added; j++) {   // up to 12 s
-            await wait(250);
-            added = count() > before;
-        }
-        if (!added) return fail('the release did not appear in the side cart');
-
-        // Leave time for Bandcamp's own request to complete before the page
-        // is left, and make sure that the row has not been taken out again.
-        await wait(2500);
-        if (count() <= before) return fail('the release was taken out of the side cart again');
-
-        log('addViaDialog: added; side cart rows ' + before + ' → ' + count() +
-            ' (with ids: ' + rows() + ')');
-        if (isShown(input)) await closeBuyModal(input, session.digitalItem);
-        return { ok: true, viaDialog: true };
+        return null;
     }
-
-    // Only album/track pages have a buy dialog.
-    if (isAlbumOrTrack) installDiscountSniffer();
 
     // ── Cart API ─────────────────────────────────────────────────────────────────
     //
@@ -2436,13 +2217,17 @@
         return null;
     }
 
-    // addToCart validates the server's reply. Bandcamp answers req=add in two
+    // addToCart validates the server's reply. "disc" (v7.78) is an accepted
+    // discount ({ id, type, … } from lookupDiscount) or absent; it adds
+    // discount_id, discount_type and ip_country_code to the request, as the
+    // buy dialog's own request has them, and tb.minPrice must then already be
+    // the discounted price (see processPage). Bandcamp answers req=add in two
     // shapes:
     //
     //   A. Full-cart reply ("resync":true, cart_data{state,sync_num,items[…]}).
     //      Checked as follows:
-    //        - cart_data.items must be a non-empty array, otherwise the cart is
-    //          blank                                      → wiped:true
+    //        - cart_data.items must be a non-empty array, otherwise the cart
+    //          is blank                                      → wiped:true
     //        - a row id that was in the cart after the previous add and is
     //          missing now (v7.74: an item was removed elsewhere): the reply
     //          is still ok but carries "drop"
@@ -2455,14 +2240,15 @@
     //      minimum): 0 or below means a blank cart → wiped:true. A total that
     //      has not risen by this release's price (v7.74) is still ok (the
     //      release was added) but carries "drop": an item was probably removed
-    //      elsewhere.
+    //      elsewhere. For a discounted add (v7.78), a total that has risen by
+    //      MORE than the discounted price is reported as "priceWarning".
     //
     //   In both shapes (v7.75) the reply's sync_num must be exactly one above
     //   that of the previous reply (see checkSyncNum); otherwise the reply
     //   carries "drop" as well.
     //
     // Any other shape is a failed release (wiped:false), not a wipe.
-    async function addToCart(tb, itemIso) {
+    async function addToCart(tb, itemIso, disc) {
         var typeCode = itemTypeCode(tb.itemType);
 
         var result = await cartRequest([
@@ -2474,7 +2260,10 @@
             'item_id='   + encodeURIComponent(tb.itemId),
             'unit_price='+ encodeURIComponent(tb.minPrice.toFixed(2)),
             'quantity=1',
+            disc ? 'discount_id='   + encodeURIComponent(disc.id)   : '',
+            disc ? 'discount_type=' + encodeURIComponent(disc.type) : '',
             tb.bandId ? 'band_id=' + encodeURIComponent(tb.bandId) : '',
+            (disc && IP_COUNTRY_CODE) ? 'ip_country_code=' + encodeURIComponent(IP_COUNTRY_CODE) : '',
         ]);
 
         if (!result.ok || !result.parsed || result.parsed.req !== 'add') {
@@ -2603,6 +2392,18 @@
             } else {
                 stSet(SUBTOTAL_KEY, cartTotal);
             }
+
+            // A discounted add whose total rose by more than the discounted
+            // price: the discount may not have been applied. Checkable only
+            // when the currencies match and there is a previous total.
+            var priceWarning = '';
+            if (disc && sameCur && !isNaN(prevSub) && cartTotal > prevSub + tb.minPrice + 0.015) {
+                priceWarning = 'the cart total rose by ' + cur + (cartTotal - prevSub).toFixed(2) +
+                               ', not by the discounted ' + cur + tb.minPrice.toFixed(2) +
+                               ' — the discount may not have been applied';
+                log('addToCart: WARNING — ' + priceWarning);
+            }
+
             var syncDropB = checkSyncNum(reply.sync_num);
             // Row ids are tracked here too, so that a later full-cart reply can
             // be compared with them.
@@ -2622,7 +2423,8 @@
             // The reply's "currency" is the cart's display currency, not the
             // item's, so it is deliberately not returned as cartCurrency.
             return { ok: true, parsed: reply, libraryMin: tb.minPrice,
-                     cartCurrency: '', drop: combineDrops([totalDrop, syncDropB]) };
+                     cartCurrency: '', drop: combineDrops([totalDrop, syncDropB]),
+                     priceWarning: priceWarning };
         }
 
         // ── Unrecognised shape ──
@@ -3119,27 +2921,31 @@
             (/^[A-Z]{3}$/.test(tb.currency || '') ? tb.currency : '') || ''
         ).toUpperCase();
 
-        // Discount code (v7.77). If a code is set for this release's host or
-        // for the page's label, the buy dialog is opened and the code applied
-        // now, because the price limit below must be compared with the
-        // DISCOUNTED price. On success the dialog stays open until the release
-        // has been added (or skipped); closeDiscountDialog closes it.
+        // Discount code (v7.78). If a code is set for this release's host or for
+        // the page's label, Bandcamp is asked (lookupDiscount) whether it is
+        // valid for this release; the first accepted one wins. This comes
+        // before the price limit, which must be compared with the DISCOUNTED
+        // price. If no code is accepted, the release is added at the full price
+        // or counted as failed, as ADD_AT_FULL_PRICE_IF_CODE_FAILS says.
         var discount = null;
         var candidates = discountCandidates();
         if (candidates.length) {
             log('Step 4a: discount code(s) to try: ' + candidates.map(function (c) {
                 return c.key + ' (' + c.why + ')';
             }).join(', '));
-            showBanner('🏷 Applying a discount code to "' + tb.title + '"…');
-            discount = await openAndApplyDiscount(digitalItem, candidates);
-            if (!discount.ok) {
-                log('Step 4a: ' + discount.reason);
+            discount = await resolveDiscount(tb, candidates);
+            if (discount && discount.price > tb.minPrice + 0.005) {
+                log('Step 4a: the discounted price ' + discount.price.toFixed(2) +
+                    ' is above the list price ' + tb.minPrice.toFixed(2) + ' — the code is ignored');
+                discount = null;
+            }
+            if (!discount) {
                 if (ADD_AT_FULL_PRICE_IF_CODE_FAILS) {
-                    log('Step 4a: ADD_AT_FULL_PRICE_IF_CODE_FAILS is set — adding at the full price');
-                    discount = null;
+                    log('Step 4a: no code accepted — the release will be added at the full price');
                 } else {
                     incStat(STAT_FAILED);
-                    showBanner('⚠️ Failed for "' + tb.title + '": ' + discount.reason +
+                    log('Step 4a: no code accepted and ADD_AT_FULL_PRICE_IF_CODE_FAILS is false');
+                    showBanner('⚠️ Failed for "' + tb.title + '": no discount code was accepted' +
                                ' — not added.', '#e67e22');
                     if (advance) setTimeout(advance, getDelay());
                     return;
@@ -3147,25 +2953,10 @@
             }
         }
 
-        async function closeDiscountDialog() {
-            if (discount && discount.ok && isShown(discount.input)) {
-                await closeBuyModal(discount.input, digitalItem);
-            }
-        }
-
-        // The price that counts: the discounted price when it is known (and
-        // not above the list price), otherwise the list price.
-        var effectivePrice = tb.minPrice;
-        if (discount && discount.price != null) {
-            if (discount.price <= tb.minPrice + 0.005) {
-                effectivePrice = discount.price;
-            } else {
-                log('Step 4a: the discounted price ' + discount.price + ' is above the list price ' +
-                    tb.minPrice.toFixed(2) + ' — ignored; the list price is used');
-            }
-        } else if (discount) {
-            log('Step 4a: the discounted price could not be read; the list price is used for the limit');
-        }
+        // What is sent to the cart, and compared with the limit: the same
+        // release with the discounted price, when a code was accepted.
+        var addTb = discount ? Object.assign({}, tb, { minPrice: discount.price }) : tb;
+        var effectivePrice = addTb.minPrice;
 
         // Price limit for this release's currency (v7.71). The price is known
         // by now, for every kind of release. A price at or above the limit for
@@ -3187,7 +2978,6 @@
             incStat(STAT_EXPENSIVE);
             lastLimitHit = { iso: itemIso, limit: limit };
             log('Step 4b: price is at or above the ' + itemIso + ' limit — skipping');
-            await closeDiscountDialog();
             showBanner('💸 At or over the price limit: "' + tb.title + '" costs ' +
                        displayCurrency + effectivePrice.toFixed(2) +
                        (discount ? ' after the discount' : '') + ' (limit ' +
@@ -3196,7 +2986,7 @@
             return;
         }
 
-        if (aborted) { await closeDiscountDialog(); hideAbortButton(); return; }
+        if (aborted) { hideAbortButton(); return; }
 
         // Full-discography warning (and, on the first such page of a run, a
         // pause that gives the user time to abort). Skipped for a deliberate
@@ -3207,7 +2997,7 @@
             var discogOffer = readDiscographyOffer();
             if (discogOffer) {
                 await discographyCheck(discogOffer);
-                if (aborted) { await closeDiscountDialog(); hideAbortButton(); return; }
+                if (aborted) { hideAbortButton(); return; }
             }
         }
 
@@ -3215,20 +3005,12 @@
             ? ' [' + progress.idx + '/' + progress.total + ']'
             : '';
 
-        var result;
-        if (discount) {
-            log('Step 5: adding through the buy dialog with the code for "' + discount.key + '"…');
-            showBanner('🛒 Adding' + progressStr + ': "' + tb.title + '" with code "' +
-                       discount.code + '"…');
-            result = await addViaDialog(discount);
-            // Bandcamp's own code made this change, so the cart's sequence
-            // number, total and row ids are restarted from the next direct add.
-            if (result.ok) resetCartTracking();
-        } else {
-            log('Step 5: submitting to cart at ' + tb.minPrice.toFixed(2) + '…');
-            showBanner('🛒 Adding' + progressStr + ': "' + tb.title + '"…');
-            result = await addToCart(tb, itemIso);
-        }
+        log('Step 5: submitting to cart at ' + addTb.minPrice.toFixed(2) +
+            (discount ? ' with the code for "' + discount.key + '" (discount_id ' +
+                        discount.id + ')' : '') + '…');
+        showBanner('🛒 Adding' + progressStr + ': "' + tb.title + '"' +
+                   (discount ? ' with code "' + discount.code + '"' : '') + '…');
+        var result = await addToCart(addTb, itemIso, discount);
 
         if (result.wiped) {
             incStat(STAT_FAILED);
@@ -3236,7 +3018,7 @@
             var fullReply = '';
             try { fullReply = JSON.stringify(result.parsed).substring(0, 2000); } catch (_) {}
             log('CART WIPE DETECTED at "' + tb.title + '" (id ' + tb.itemId +
-                ', type ' + tb.itemType + ', unit_price ' + tb.minPrice.toFixed(2) +
+                ', type ' + tb.itemType + ', unit_price ' + addTb.minPrice.toFixed(2) +
                 '): ' + result.reason + '. Full reply: ' + fullReply);
             aborted = true;
             clearQueueState();
@@ -3276,30 +3058,28 @@
 
         if (result.ok) {
             incStat(STAT_ADDED);
-            if (result.viaDialog) {
-                // Bandcamp's own code updated the side cart: lastAdd stays null.
-                showBanner('✅ Added' + progressStr + ': "' + tb.title + '" with code "' +
-                           discount.code + '" (' + (discount.price != null
-                               ? 'discounted price ' + displayCurrency + discount.price.toFixed(2) +
-                                 ', list price ' + displayCurrency + tb.minPrice.toFixed(2)
-                               : 'price as discounted by Bandcamp') + ')', '#27ae60');
-            } else {
-                if (!displayCurrency && result.cartCurrency) {
-                    displayCurrency = symbolFromIso(result.cartCurrency);
-                    log('Step 5: display currency from cart response: "' + displayCurrency + '"');
-                }
-                // Kept for the side-cart update at the end of the run.
-                lastAdd = {
-                    tb:     tb,
-                    result: result,
-                    iso:    resolveItemIso(tb, modalIso || result.cartCurrency, displayCurrency,
-                                           readDomIso(digitalItem),
-                                           result.parsed && result.parsed.currency),
-                };
-                log('Step 5: item currency code for the side cart = "' + lastAdd.iso + '"');
-                showBanner('✅ Added' + progressStr + ': "' + tb.title + '" at ' +
-                           displayCurrency + tb.minPrice.toFixed(2), '#27ae60');
+            if (!displayCurrency && result.cartCurrency) {
+                displayCurrency = symbolFromIso(result.cartCurrency);
+                log('Step 5: display currency from cart response: "' + displayCurrency + '"');
             }
+            // Kept for the side-cart update at the end of the run. It holds
+            // the price that was added (the discounted one, for a discount).
+            lastAdd = {
+                tb:     addTb,
+                result: result,
+                iso:    resolveItemIso(addTb, modalIso || result.cartCurrency, displayCurrency,
+                                       readDomIso(digitalItem),
+                                       result.parsed && result.parsed.currency),
+            };
+            log('Step 5: item currency code for the side cart = "' + lastAdd.iso + '"');
+            showBanner('✅ Added' + progressStr + ': "' + tb.title + '" at ' +
+                       displayCurrency + addTb.minPrice.toFixed(2) +
+                       (discount
+                           ? ' (code "' + discount.code + '"; list price ' +
+                             displayCurrency + tb.minPrice.toFixed(2) + ')'
+                           : '') +
+                       (result.priceWarning ? ' ⚠️ ' + result.priceWarning : ''),
+                       result.priceWarning ? AMBER : '#27ae60');
         } else {
             incStat(STAT_FAILED);
             var errMsg = '';
