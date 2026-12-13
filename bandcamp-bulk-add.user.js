@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      7.64
+// @version      7.65
 // @description  Queues every digital release on a Bandcamp /music page and POSTs
 //               each directly to the Bandcamp cart API — no modal interaction
 //               except for NYP releases, where the modal is opened briefly to
@@ -28,28 +28,33 @@
 //                 5. ISO_SYMBOLS fallback map
 //               An Abort button is shown during queue processing.
 //               On individual album/track pages a line is injected directly
-//               below the "Buy Digital Album / Send as Gift" links:
-//               "🛒 Add [just this], or [this and N following items] to cart".
-//               (The wording is kept short so that the line does not wrap, even
-//               when N has three or more digits.) The first link adds just
-//               this release (it does not need the grid). The second fetches
-//               the correct /music grid — using the label's Bandcamp host when
-//               a "More from <Label>" (.back-to-label-link) anchor is present,
-//               otherwise the artist's own host — then queues the current
-//               release plus all following ones. The second link shows "…" in
-//               place of N until the grid has loaded, and reads "this and 1
-//               following item" when only one follows. When nothing follows,
-//               the sentence becomes "🛒 Add [this release] to cart". If the
-//               current release is not in that grid (or the grid cannot be
-//               read), only the first link is offered, with an amber note
-//               explaining why. When the work on this page is finished, the
-//               line reports the outcome (for example "✅ Added to the cart.").
+//               below the "Buy Digital Album / Send as Gift" links. A release
+//               can belong to several discographies, so the line offers one
+//               "this and N following" link per grid:
+//               "🛒 Add [just this], [this and N following <label> items], or
+//               [this and M following <artist> items] to cart".
+//               The label grid is that of the "More from <Label>"
+//               (.back-to-label-link) anchor; the artist grid is that of the
+//               page's own "discography" link (the artist's host). When the page
+//               has no label back-link, or both grids are the same, there is a
+//               single grid and the wording is the generic "this and N
+//               following items". The first link adds just this release (it
+//               does not need a grid). Each following link queues the current
+//               release plus all following ones in that grid, and shows "…" in
+//               place of N until its grid has loaded; it reads "1 following
+//               item" when only one follows. A link whose grid does not contain
+//               this release, or has nothing after it, is removed. When no link
+//               remains, the sentence becomes "🛒 Add [this release] to cart".
+//               If a grid cannot be used because the current release is not in
+//               it (or it cannot be read), an amber note explains why. When the
+//               work on this page is finished, the line reports the outcome
+//               (for example "✅ Added to the cart.").
 //               Grid URLs are read by merging server-rendered <li> anchors
 //               (first ~16, in correct grid order) with the data-client-items
 //               JSON attribute on <ol#music-grid> (remaining releases).
 //               The /music button displays the exact release count before being
-//               clicked, and the "following items" link displays the exact
-//               number of items that follow.
+//               clicked, and each "following items" link displays the exact
+//               number of items that follow in its grid.
 //               The banner shows "X of Y" progress during a run.
 //               The delay between releases is adjustable via the Tampermonkey
 //               menu (persisted with GM_setValue).
@@ -155,6 +160,12 @@
 //               another Bandcamp tab offer to resume it. The delay setting and
 //               the grid cache remain shared. Where GM_getTab is unavailable
 //               the script falls back to shared storage, as before.
+//               v7.65: a release can be in several discographies. Album/track
+//               pages now offer a "this and N following" link for the label's
+//               grid (back-link) and for the artist's own grid (the page's
+//               "discography" link), each worded with the name taken from the
+//               page (see getGridSources). The grid cache now holds several
+//               grids at once (new storage key), one entry per /music URL.
 // @author       You
 // @match        *://*.bandcamp.com/music
 // @match        *://*.bandcamp.com/album/*
@@ -189,7 +200,8 @@
 
     // Shared by all tabs, deliberately: a setting and a cache.
     const DELAY_KEY     = 'bc_cart_delay';
-    const GRID_KEY      = 'bc_cart_grid_cache';
+    const GRID_KEY      = 'bc_cart_grid_cache2';   // { "<music URL>": { time, urls, titles } }
+    const GRID_KEY_OLD  = 'bc_cart_grid_cache';    // v7.64 and earlier: one grid only
     const DELAY_DEFAULT = 1500;
 
     const STAT_ADDED  = 'bc_stat_added';
@@ -213,8 +225,10 @@
     // release, so that the user can abort (see discographyCheck).
     const DISCOG_PAUSE_MS = 10000;
 
-    // How long a fetched /music grid is reused (see loadGrid).
-    const GRID_TTL_MS = 10 * 60 * 1000;
+    // How long a fetched /music grid is reused (see loadGrid), and how many
+    // grids the cache keeps at once (a label's and an artist's, for a start).
+    const GRID_TTL_MS      = 10 * 60 * 1000;
+    const GRID_MAX_ENTRIES = 8;
 
     // The fallback reload that refreshes the side cart (see
     // reloadToRefreshCart): the pause before it, and the longest time for which
@@ -239,6 +253,9 @@
     // banner after a fallback reload).
     var lastSideCartNote = '';
 
+    // The v7.64 grid cache held a single grid under another key; drop it.
+    try { GM_deleteValue(GRID_KEY_OLD); } catch (_) {}
+
     // ── Delay helper ─────────────────────────────────────────────────────────────
 
     function getDelay() {
@@ -249,7 +266,7 @@
     // ── Logging ──────────────────────────────────────────────────────────────────
 
     function log(msg) {
-        console.log('[BC-Cart v7.64] ' + msg);
+        console.log('[BC-Cart v7.65] ' + msg);
         // Remember why the in-place side-cart update failed (shown after a
         // fallback reload).
         var m = /^(?:updateSideCartInPlace: |refreshSideCart: the in-place update threw: )(.*)$/.exec(msg);
@@ -896,6 +913,10 @@
     }
 
     // ── Music-page URL resolver ──────────────────────────────────────────────────
+    //
+    // getMusicPageUrl gives the grid used by the previous/next buttons: the
+    // label's when the page has a "More from <Label>" back-link, otherwise the
+    // page's own host. (The "this and following" links use getGridSources.)
 
     function getMusicPageUrl() {
         var labelLink = document.querySelector('.back-to-label-link');
@@ -908,6 +929,102 @@
         }
         log('getMusicPageUrl: using ' + location.origin + '/music');
         return location.origin + '/music';
+    }
+
+    // ── Grid sources for the "this and following" links ──────────────────────────
+    //
+    // A release can belong to several discographies: a label's (the page's
+    // "more from <Label>" back-link) and the artist's own (the page's
+    // "discography" link, which points at the artist's /music). This returns
+    // the distinct grids to offer, label first:
+    //
+    //   [ { kind: 'label',  name: 'Morr Music',  url: 'https://morrmusic.bandcamp.com/music' },
+    //     { kind: 'artist', name: 'Tenniscoats', url: 'https://tenniscoats.bandcamp.com/music' } ]
+    //
+    // When there is no label back-link, or the two grids are the same, there is
+    // one entry { kind: 'only', name: '', url } and the wording stays generic.
+    //
+    // The markup of the name elements has not been seen, so the readers below
+    // are deliberately forgiving, and the elements are logged.
+
+    // "← more from Morr Music" (possibly spread over several lines) → "Morr Music".
+    function readLabelName(a) {
+        var raw = a.textContent.replace(/\s+/g, ' ').trim();
+        var name = raw.replace(/^[^A-Za-z0-9]*more from\s+/i, '').trim();
+        if (name === raw) name = raw.replace(/^[^\p{L}\p{N}]+/u, '').trim();
+        log('readLabelName: "' + raw + '" → "' + name + '"');
+        return name;
+    }
+
+    // The artist's name from <p id="band-name-location"> (the name is the
+    // first element, "Tokyo, Japan" or similar follows it).
+    function readArtistName() {
+        var p = document.getElementById('band-name-location');
+        var name = '';
+        if (p) {
+            log('readArtistName: #band-name-location HTML: ' +
+                p.outerHTML.replace(/\s+/g, ' ').substring(0, 500));
+            var t = p.querySelector('.title') || p.firstElementChild;
+            name = (t ? t.textContent : p.textContent).replace(/\s+/g, ' ').trim();
+        } else {
+            log('readArtistName: #band-name-location not found');
+        }
+        if (!name) {
+            var og = document.querySelector('meta[property="og:site_name"]');
+            if (og && og.content) {
+                name = og.content.trim();
+                log('readArtistName: using og:site_name');
+            }
+        }
+        log('readArtistName: "' + name + '"');
+        return name;
+    }
+
+    // The page's own link to the discography (text "discography", path /music),
+    // as an absolute /music URL. Falls back to this page's host.
+    function findArtistMusicUrl() {
+        var hit = Array.from(document.querySelectorAll('a[href]')).find(function (a) {
+            if (!/^\s*discography\s*$/i.test(a.textContent)) return false;
+            try {
+                return new URL(a.getAttribute('href'), location.href)
+                    .pathname.replace(/\/$/, '') === '/music';
+            } catch (_) { return false; }
+        });
+        if (hit) {
+            var u = new URL(hit.getAttribute('href'), location.href).origin + '/music';
+            log('findArtistMusicUrl: "discography" link → ' + u);
+            return u;
+        }
+        log('findArtistMusicUrl: no "discography" link; using ' + location.origin + '/music');
+        return location.origin + '/music';
+    }
+
+    function getGridSources() {
+        var labelUrl = '', labelName = '';
+        var labelLink = document.querySelector('.back-to-label-link');
+        if (labelLink && labelLink.href) {
+            try {
+                labelUrl  = new URL(labelLink.href).origin + '/music';
+                labelName = readLabelName(labelLink);
+                log('getGridSources: label back-link HTML: ' +
+                    labelLink.outerHTML.replace(/\s+/g, ' ').substring(0, 400));
+            } catch (_) { labelUrl = ''; }
+        }
+        var artistUrl = findArtistMusicUrl();
+
+        var sources;
+        if (labelUrl && labelUrl !== artistUrl) {
+            sources = [
+                { kind: 'label',  name: labelName || 'label',   url: labelUrl },
+                { kind: 'artist', name: readArtistName() || 'artist', url: artistUrl },
+            ];
+        } else {
+            sources = [{ kind: 'only', name: '', url: artistUrl }];
+        }
+        log('getGridSources: ' + sources.map(function (s) {
+            return s.kind + ' "' + s.name + '" ' + s.url;
+        }).join(' | '));
+        return sources;
     }
 
     // ── Grid URL fetcher ─────────────────────────────────────────────────────────
@@ -988,44 +1105,60 @@
         });
     }
 
-    // Cached, de-duplicated access to the grid. The cache lives in script
-    // storage (shared across Bandcamp subdomains and tabs) for GRID_TTL_MS. A
-    // cached grid that does not contain mustContain (a normalised URL) is
-    // refetched, unless it was fetched within the last 15 seconds. Concurrent
-    // callers for the same grid share one request.
-    var gridPending = null;
+    // Cached, de-duplicated access to the grids. The cache lives in script
+    // storage (shared across Bandcamp subdomains and tabs) as one entry per
+    // /music URL, each reused for GRID_TTL_MS; at most GRID_MAX_ENTRIES are
+    // kept. A cached grid that does not contain mustContain (a normalised URL)
+    // is refetched, unless it was fetched within the last 15 seconds.
+    // Concurrent callers for the same grid share one request; requests for
+    // different grids proceed independently.
+    var gridPending = {};
+
+    function readGridCache() {
+        try {
+            var c = JSON.parse(GM_getValue(GRID_KEY, '{}'));
+            return (c && typeof c === 'object' && !Array.isArray(c)) ? c : {};
+        } catch (_) { return {}; }
+    }
 
     function loadGrid(musicUrl, mustContain, callback) {
-        try {
-            var c = JSON.parse(GM_getValue(GRID_KEY, 'null'));
-            if (c && c.musicUrl === musicUrl && Array.isArray(c.urls) && c.urls.length &&
-                Date.now() - c.time < GRID_TTL_MS &&
-                (Date.now() - c.time < 15000 || !mustContain ||
-                 c.urls.indexOf(mustContain) >= 0)) {
-                log('loadGrid: using cached grid (' + c.urls.length + ' releases, ' +
-                    Math.round((Date.now() - c.time) / 1000) + ' s old)');
-                callback(c.urls, new URL(musicUrl).origin, c.titles || {});
-                return;
-            }
-        } catch (_) {}
-
-        if (gridPending && gridPending.musicUrl === musicUrl) {
-            gridPending.callbacks.push(callback);
+        var hit = readGridCache()[musicUrl];
+        if (hit && Array.isArray(hit.urls) && hit.urls.length &&
+            Date.now() - hit.time < GRID_TTL_MS &&
+            (Date.now() - hit.time < 15000 || !mustContain ||
+             hit.urls.indexOf(mustContain) >= 0)) {
+            log('loadGrid: using cached grid ' + musicUrl + ' (' + hit.urls.length +
+                ' releases, ' + Math.round((Date.now() - hit.time) / 1000) + ' s old)');
+            callback(hit.urls, new URL(musicUrl).origin, hit.titles || {});
             return;
         }
 
-        var pending = { musicUrl: musicUrl, callbacks: [callback] };
-        gridPending = pending;
+        if (gridPending[musicUrl]) {
+            gridPending[musicUrl].callbacks.push(callback);
+            return;
+        }
+
+        var pending = { callbacks: [callback] };
+        gridPending[musicUrl] = pending;
         fetchGridUrls(musicUrl, function (urls, origin, titles) {
-            gridPending = null;
+            delete gridPending[musicUrl];
             if (urls && urls.length) {
                 try {
-                    GM_setValue(GRID_KEY, JSON.stringify({
-                        musicUrl: musicUrl,
-                        time:     Date.now(),
-                        urls:     urls,
-                        titles:   titles || {},
-                    }));
+                    var cache = readGridCache();
+                    cache[musicUrl] = {
+                        time:   Date.now(),
+                        urls:   urls,
+                        titles: titles || {},
+                    };
+                    // Drop expired entries, then keep only the newest few.
+                    var keep = Object.keys(cache).filter(function (k) {
+                        return cache[k] && Date.now() - cache[k].time < GRID_TTL_MS;
+                    }).sort(function (a, b) {
+                        return cache[b].time - cache[a].time;
+                    }).slice(0, GRID_MAX_ENTRIES);
+                    var pruned = {};
+                    keep.forEach(function (k) { pruned[k] = cache[k]; });
+                    GM_setValue(GRID_KEY, JSON.stringify(pruned));
                 } catch (e) { log('loadGrid: could not cache grid: ' + e); }
             }
             pending.callbacks.forEach(function (cb) { cb(urls, origin, titles || {}); });
@@ -1802,7 +1935,8 @@
     // grid, "next" the entry after it (the same direction as the "following
     // items" link). Each is a real <a href>, so middle-click opens a new tab.
     // They are greyed out until the grid is known, at either end of the grid,
-    // and when this page is not in the grid.
+    // and when this page is not in the grid. The grid used is the label's when
+    // there is a label back-link (see getMusicPageUrl).
 
     function injectNavButtons() {
         waitForElement('h2.trackTitle, #name-section h2').then(function () {
@@ -2225,19 +2359,24 @@
 
     // ── Phase 2b: add-from-this-page actions ─────────────────────────────────────
     //
-    // One sentence with two links, placed below the buy links:
+    // One sentence, placed below the buy links. A release can be in several
+    // discographies, so there is one "this and N following" link per grid (see
+    // getGridSources). With a label back-link and the artist's own grid:
+    //
+    //   🛒 Add [just this], [this and N following <label> items], or
+    //          [this and M following <artist> items] to cart
+    //
+    // and with a single grid:
     //
     //   🛒 Add [just this], or [this and N following items] to cart
     //
-    //   - "just this" starts a one-release run at once; it does not need the
-    //     grid.
-    //   - "this and N following items" needs the grid, and stays greyed out
-    //     (with "…" in place of N) until it has loaded. It reads "1 following
-    //     item" when only one follows.
-    //   - If there is nothing following (last release, release not in the grid,
-    //     grid unreadable) the second link is removed and the first reads
-    //     "this release". When the release is not in the grid, or the grid
-    //     cannot be read, an amber note says so.
+    //   - "just this" starts a one-release run at once; it does not need a grid.
+    //   - Each "this and N following" link needs its own grid, and stays greyed
+    //     out (with "…" in place of N) until that grid has loaded. It reads
+    //     "1 following item" when only one follows.
+    //   - A link is removed when the release is not in that grid (an amber note
+    //     says why) or nothing follows it there. When no such link remains the
+    //     sentence reads "Add [this release] to cart".
     //   - Once a link is clicked, the sentence is replaced by a status line,
     //     which is updated with the outcome when this page's work is finished.
     //   - When a run that added something on this page finishes here, the side
@@ -2245,18 +2384,15 @@
     //     the page reloaded; the status line is then saved and put back, so
     //     the links do not reappear and the same release cannot be added twice
     //     by accident.
-    //   - The wording is deliberately short ("items", not "releases") so that
-    //     the sentence stays on one line even when N has three or more digits.
-    //     Tooltips, menu commands and banners still say "release(s)".
 
     waitForElement('li.buyItem').then(function () {
         var digitalItem = findDigitalItem();
         if (!digitalItem) return;
 
-        var musicUrl     = getMusicPageUrl();
-        var cachedUrls   = null;
+        var sources      = getGridSources();
         var singleReason = null;   // set only when the grid forced a single-release run
         var started      = false;
+        var notes        = [];
 
         // ── The sentence ──
         var row = document.createElement('div');
@@ -2292,16 +2428,46 @@
             a.title = tip || '';
         }
 
-        var lead       = makeText('🛒 Add ');
-        var linkOnly   = makeActionLink('just this');
-        var sep        = makeText(', or ');
-        var linkFollow = makeActionLink('this and … following items');
-        var tail       = makeText(' to cart');
+        // "this and 223 following Morr Music items"; "…" until the count is known.
+        function followLinkText(s, n) {
+            return 'this and ' + (n == null ? '…' : n) + ' following ' +
+                   (s.name ? s.name + ' ' : '') + (n === 1 ? 'item' : 'items');
+        }
 
-        [lead, linkOnly, sep, linkFollow, tail].forEach(function (n) { row.appendChild(n); });
-
+        var linkOnly = makeActionLink('just this');
         setActionState(linkOnly, true, 'Add just this release to the cart.');
-        setActionState(linkFollow, false, 'Loading the release list…');
+
+        // state: 'loading' (link shown, greyed out), 'ready' (link shown,
+        // active) or 'none' (link not shown).
+        sources.forEach(function (s) {
+            s.urls  = null;
+            s.state = 'loading';
+            s.link  = makeActionLink(followLinkText(s, null));
+            setActionState(s.link, false, 'Loading the release list…');
+            s.link.addEventListener('click', function (e) {
+                e.preventDefault();
+                if (s.link.dataset.enabled !== '1') return;
+                runFollowing(s);
+            });
+        });
+
+        // Rebuilds the sentence from the links that are still on offer:
+        //   "Add A to cart" / "Add A, or B to cart" / "Add A, B, or C to cart".
+        function layout() {
+            if (started) return;
+            var shown = sources.filter(function (s) { return s.state !== 'none'; });
+            linkOnly.textContent = shown.length ? 'just this' : 'this release';
+
+            var links = [linkOnly].concat(shown.map(function (s) { return s.link; }));
+            while (row.firstChild) row.removeChild(row.firstChild);
+            row.appendChild(makeText('🛒 Add '));
+            links.forEach(function (l, i) {
+                if (i > 0) row.appendChild(makeText(i === links.length - 1 ? ', or ' : ', '));
+                row.appendChild(l);
+            });
+            row.appendChild(makeText(' to cart'));
+        }
+        layout();
 
         var linksEl = digitalItem.querySelector('.buyItemLinks');
         if (linksEl) {
@@ -2318,23 +2484,17 @@
             row.textContent = reloadRestore.row;
         }
 
-        // Nothing follows this release (or the grid is unusable): show a
-        // single link, worded "this release".
-        function showOnlyThisLayout() {
-            linkOnly.textContent = 'this release';
-            sep.style.display        = 'none';
-            linkFollow.style.display = 'none';
-        }
-
-        function describeSingleReason(allUrls) {
+        function describeSingleReason(allUrls, url) {
             if (allUrls && allUrls.length) {
-                return 'it is not listed in the release grid at ' + musicUrl +
+                return 'it is not listed in the release grid at ' + url +
                        ' (' + allUrls.length + ' releases)';
             }
-            return 'the release grid at ' + musicUrl + ' could not be read';
+            return 'the release grid at ' + url + ' could not be read';
         }
 
-        function showNote(text) {
+        // One amber note; each unusable grid adds a sentence to it.
+        function addNote(text) {
+            notes.push(text);
             var note = document.getElementById('bc-bulk-note');
             if (!note) {
                 note = document.createElement('div');
@@ -2351,7 +2511,7 @@
                 });
                 row.insertAdjacentElement('afterend', note);
             }
-            note.textContent = '⚠️ ' + text;
+            note.textContent = '⚠️ ' + notes.join(' ');
         }
 
         // Tell the user about a discography offer before the run is started.
@@ -2376,39 +2536,45 @@
             row.insertAdjacentElement('afterend', note);
         })();
 
-        // ── Prefetch the grid, to size the second link ──
-        loadGrid(musicUrl, normaliseUrl(location.href), function (allUrls) {
-            if (started) return;   // the user chose "just this" before the grid arrived
+        // ── Prefetch every grid, to size its link ──
+        var here = normaliseUrl(location.href);
 
-            cachedUrls = allUrls || [];
+        sources.forEach(function (s) {
+            loadGrid(s.url, here, function (allUrls) {
+                if (started) return;   // the user chose "just this" before the grid arrived
 
-            var idx = cachedUrls.indexOf(normaliseUrl(location.href));
+                s.urls = allUrls || [];
+                var idx = s.urls.indexOf(here);
 
-            if (idx < 0) {
-                var reason = describeSingleReason(cachedUrls);
-                log('Phase 2b prefetch: current release not found (grid size ' +
-                    cachedUrls.length + ') → only-this layout');
-                showOnlyThisLayout();
-                showNote('Only this release can be added from this page because ' +
-                         reason + '.');
-                return;
-            }
+                if (idx < 0) {
+                    var reason = describeSingleReason(s.urls, s.url);
+                    log('Phase 2b prefetch [' + s.kind + ']: current release not found (grid size ' +
+                        s.urls.length + ')');
+                    s.state = 'none';
+                    addNote(sources.length === 1
+                        ? 'Only this release can be added from this page because ' + reason + '.'
+                        : 'The "' + s.name + '" grid cannot be offered because ' + reason + '.');
+                    layout();
+                    return;
+                }
 
-            var followCount = cachedUrls.length - idx - 1;
-            log('Phase 2b prefetch: idx=' + idx +
-                ' of ' + cachedUrls.length + ' → followCount=' + followCount);
+                var followCount = s.urls.length - idx - 1;
+                log('Phase 2b prefetch [' + s.kind + ']: idx=' + idx + ' of ' + s.urls.length +
+                    ' → followCount=' + followCount);
 
-            if (followCount < 1) {
-                showOnlyThisLayout();
-                return;
-            }
+                if (followCount < 1) {
+                    s.state = 'none';
+                    layout();
+                    return;
+                }
 
-            linkFollow.textContent = followCount === 1
-                ? 'this and 1 following item'
-                : 'this and ' + followCount + ' following items';
-            setActionState(linkFollow, true,
-                'Add this release and the ' + followCount +
-                ' after it in the grid to the cart.');
+                s.state = 'ready';
+                s.link.textContent = followLinkText(s, followCount);
+                setActionState(s.link, true,
+                    'Add this release and the ' + followCount + ' after it in the ' +
+                    (s.name ? s.name + ' ' : '') + 'grid to the cart.');
+                layout();
+            });
         });
 
         // ── Status line ──
@@ -2448,10 +2614,11 @@
         // ── Starting a run ──
         //
         // single = true  → this release only (the user's explicit choice).
-        // single = false → this release plus those after it in the grid; if
-        //                  this release is not in the grid, falls back to this
-        //                  release only, with a warning.
-        function beginRun(allUrls, single) {
+        // single = false → this release plus those after it in the grid
+        //                  "source" (allUrls); if this release is not in the
+        //                  grid, falls back to this release only, with a
+        //                  warning.
+        function beginRun(allUrls, single, source) {
             if (started) return;
             started = true;
 
@@ -2461,16 +2628,18 @@
             var currentUrl = normaliseUrl(location.href);
             var idx = (!single && allUrls && allUrls.length)
                 ? allUrls.indexOf(currentUrl) : -1;
-            log('Phase 2b begin: single=' + single + ' currentUrl=' + currentUrl +
+            log('Phase 2b begin: single=' + single +
+                (source ? ' grid=' + source.kind + ' "' + source.name + '"' : '') +
+                ' currentUrl=' + currentUrl +
                 ' idx=' + idx + ' total=' + (allUrls ? allUrls.length : 0));
 
             var queueRest = [];
             singleReason = null;
             if (!single) {
                 if (idx < 0) {
-                    singleReason = describeSingleReason(allUrls);
-                    showNote('Only this release will be processed because ' +
-                             singleReason + '.');
+                    singleReason = describeSingleReason(allUrls, source ? source.url : '');
+                    addNote('Only this release will be processed because ' +
+                            singleReason + '.');
                 } else {
                     queueRest = allUrls.slice(idx + 1);
                 }
@@ -2492,7 +2661,8 @@
             } else {
                 log('Phase 2b: queued ' + queueRest.length + ' after current');
                 showBanner('▶ Processing this release + ' +
-                           queueRest.length + ' following…');
+                           queueRest.length + ' following' +
+                           (source && source.name ? ' (' + source.name + ')' : '') + '…');
             }
 
             showAbortButton();
@@ -2537,18 +2707,21 @@
         }
 
         function runOnlyThis() {
-            beginRun(null, true);
+            beginRun(null, true, null);
         }
 
-        function runFollowing() {
+        // Used by the links (always 'ready') and by the menu commands (any state).
+        function runFollowing(s) {
             if (started) return;
-            if (cachedUrls !== null) {
-                beginRun(cachedUrls, false);
+            if (s.state === 'ready') {
+                beginRun(s.urls, false, s);
+            } else if (s.state === 'none') {
+                showBanner('⚠️ Nothing can be added after this release from the ' +
+                           (s.name ? s.name + ' ' : '') + 'grid (see the note under the buy links).',
+                           AMBER);
             } else {
-                row.textContent = '⏳ Fetching discography…';
-                loadGrid(musicUrl, normaliseUrl(location.href), function (allUrls) {
-                    beginRun(allUrls, false);
-                });
+                showBanner('⏳ The ' + (s.name ? s.name + ' ' : '') +
+                           'release list is still loading — try again in a moment.');
             }
         }
 
@@ -2558,14 +2731,12 @@
             runOnlyThis();
         });
 
-        linkFollow.addEventListener('click', function (e) {
-            e.preventDefault();
-            if (linkFollow.dataset.enabled !== '1') return;
-            runFollowing();
-        });
-
         GM_registerMenuCommand('🛒 Add Only This Release to Cart', runOnlyThis);
-        GM_registerMenuCommand('🛒 Add This + All Following Releases to Cart', runFollowing);
+        sources.forEach(function (s) {
+            GM_registerMenuCommand(
+                '🛒 Add This + All Following ' + (s.name ? s.name + ' ' : '') + 'Releases to Cart',
+                function () { runFollowing(s); });
+        });
     }).catch(function () {
         // No buyItem — not a purchasable page.
     });
