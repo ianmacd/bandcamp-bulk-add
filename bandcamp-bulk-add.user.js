@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      7.61
+// @version      7.62
 // @description  Queues every digital release on a Bandcamp /music page and POSTs
 //               each directly to the Bandcamp cart API — no modal interaction
 //               except for NYP releases, where the modal is opened briefly to
@@ -58,12 +58,13 @@
 //               A summary banner at the end shows counts of added, already
 //               owned, free e-mail downloads skipped, no digital option, and
 //               failed releases.
-//               When a run that added at least one release finishes normally,
-//               the page is reloaded once so that the side cart shows the
-//               current cart; the final banner and the status line are
-//               carried over to the reloaded page.
+//               When a run that added a release on its last page finishes
+//               normally, the side cart is brought up to date in place (see
+//               refreshSideCart); if that is not possible, the page is
+//               reloaded once instead, and the final banner and the status
+//               line are carried over to the reloaded page.
 //               An "Empty cart" <a> element with classes buttonLink notSkinnable
-//               is injected into #sidecartFooter above the checkout button.
+//               is injected into #sidecarFooter above the checkout button.
 //               Using an <a> (same element type as #sidecartCheckout) ensures
 //               Bandcamp's CSS rules apply correctly. No confirmation prompt.
 //               Page reloads after emptying.
@@ -125,9 +126,19 @@
 //               used first, then minimum_price, then minimum_price_nonzero.
 //               v7.61: the side cart did not show items added from the page
 //               that the run finished on. After a run that added at least one
-//               release, the page is now reloaded once; the final banner and
-//               the status line are saved before the reload and restored
+//               release, the page was reloaded once; the final banner and
+//               the status line were saved before the reload and restored
 //               after it. No reload after Abort or a halt.
+//               v7.62: the side cart is now updated in place instead (see
+//               refreshSideCart / updateSideCartInPlace), using the page's own
+//               Sidecart object (Bandcamp's cart code), so nothing on screen is
+//               lost. The reload of v7.61 remains as the fallback when the
+//               in-place update is not possible. It is attempted only when the
+//               page that the run ended on added a release itself: a page
+//               that added nothing was loaded with the current cart already.
+//               The "Empty cart" button now also appears when the first item
+//               is added in place (its visibility check watches the whole
+//               side cart).
 // @author       You
 // @match        *://*.bandcamp.com/music
 // @match        *://*.bandcamp.com/album/*
@@ -137,6 +148,7 @@
 // @grant        GM_deleteValue
 // @grant        GM_registerMenuCommand
 // @grant        GM_xmlhttpRequest
+// @grant        unsafeWindow
 // @connect      bandcamp.com
 // @run-at       document-idle
 // ==/UserScript==
@@ -176,9 +188,9 @@
     // How long a fetched /music grid is reused (see loadGrid).
     const GRID_TTL_MS = 10 * 60 * 1000;
 
-    // The reload that refreshes the side cart (see reloadToRefreshCart): the
-    // pause before it, and the longest time for which the saved banner and
-    // status line are still considered current afterwards.
+    // The fallback reload that refreshes the side cart (see
+    // reloadToRefreshCart): the pause before it, and the longest time for which
+    // the saved banner and status line are still considered current afterwards.
     const RELOAD_DELAY_MS   = 400;
     const RELOAD_MAX_AGE_MS = 30000;
 
@@ -186,6 +198,11 @@
     const isAlbumOrTrack = /^\/(album|track)\//.test(path);
 
     var aborted = false;
+
+    // What this page added to the cart, kept so that the side cart can be
+    // updated when the run ends here: { tb, result, iso }. Null when this page
+    // added nothing. Set in processPage.
+    var lastAdd = null;
 
     // ── Delay helper ─────────────────────────────────────────────────────────────
 
@@ -196,7 +213,7 @@
 
     // ── Logging ──────────────────────────────────────────────────────────────────
 
-    function log(msg) { console.log('[BC-Cart v7.61] ' + msg); }
+    function log(msg) { console.log('[BC-Cart v7.62] ' + msg); }
     function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
 
     // ── Stat helpers ─────────────────────────────────────────────────────────────
@@ -313,14 +330,169 @@
 
     // ── Refreshing the side cart ─────────────────────────────────────────────────
     //
-    // Items added by this script do not appear in Bandcamp's side cart until
-    // the page is loaded again (the page's own script is not told about
-    // them). When a run that added something finishes on this page, the page
-    // is therefore reloaded once. A reload discards everything on screen, so
-    // the banner (text and colour) and the status line under the buy links are
+    // Items added by this script (a direct POST to /cart/cb) do not appear in
+    // Bandcamp's side cart, because the page's own cart object is not told
+    // about them. Bandcamp's own add routine (Cart.add_to_cart in its bundle)
+    // does three things: it inserts a row into the side cart, sends req=add,
+    // and on the reply calls Sidecart.needs_resync(reply) — a full-cart reply
+    // ("resync":true) rebuilds the side cart from cart_data, while an
+    // incremental reply only updates the sync number and the summary.
+    //
+    // updateSideCartInPlace mirrors that, using the reply this script already
+    // holds. It deliberately does NOT hand the reply to Bandcamp's resp_add:
+    // that routine deletes the item again (req=del) if the reply's local_id
+    // does not match a row, and this script's requests carry a different one.
+    //
+    // If anything is missing or throws, refreshSideCart falls back to
+    // reloadToRefreshCart: a reload discards everything on screen, so the
+    // banner (text and colour) and the status line under the buy links are
     // saved first and put back by takeReloadRestore() on the reloaded page.
     // The saved copy is used only for the same URL, within RELOAD_MAX_AGE_MS,
     // and is deleted as soon as it is read.
+
+    // The page's own window (Bandcamp's globals such as Sidecart live there).
+    function pageWin() {
+        return (typeof unsafeWindow !== 'undefined' && unsafeWindow) ? unsafeWindow : window;
+    }
+
+    // The ISO code of the currency in which the item is priced. Bandcamp's
+    // side-cart row template needs it (CurrencyData.info is keyed by it).
+    // Sources, in order: the code in the modal's price text ("€0.50 EUR"),
+    // data-tralbum, the page's TralbumData, and finally a symbol that matches
+    // exactly one entry of CurrencyData. Returns '' when none is usable.
+    function resolveItemIso(tb, modalIso, symbol) {
+        var W    = pageWin();
+        var info = W.CurrencyData && W.CurrencyData.info;
+        if (!info) return '';
+        var td = W.TralbumData;
+        var candidates = [
+            modalIso,
+            tb.currency,
+            td && td.currency,
+            td && td.current && td.current.currency,
+        ];
+        var sym = String(symbol || '').trim();
+        if (sym) {
+            var hits = Object.keys(info).filter(function (k) {
+                return info[k] && info[k].prefix === sym;
+            });
+            if (hits.length === 1) candidates.push(hits[0]);
+        }
+        for (var i = 0; i < candidates.length; i++) {
+            var c = candidates[i];
+            if (typeof c === 'string' && /^[A-Z]{3}$/.test(c) && info[c]) return c;
+        }
+        return '';
+    }
+
+    // Returns true when the side cart now shows the item. Returns false
+    // (before changing anything, where possible) when it cannot be done.
+    function updateSideCartInPlace(add) {
+        var W     = pageWin();
+        var sc    = W.Sidecart;
+        var reply = add && add.result && add.result.parsed;
+
+        if (!sc || !reply || !Array.isArray(sc.cart_items) ||
+            ['needs_resync', 'add_item_to_list', 'show_cart', 'snarf_cart_summary']
+                .some(function (m) { return typeof sc[m] !== 'function'; })) {
+            log('updateSideCartInPlace: the page\'s Sidecart object is not usable');
+            return false;
+        }
+
+        // Work on a copy, so that nothing is shared with the page.
+        reply = JSON.parse(JSON.stringify(reply));
+        var tb       = add.tb;
+        var typeCode = itemTypeCode(tb.itemType);
+        var before   = sc.cart_items.length;
+
+        // ── Full-cart reply: let Bandcamp rebuild the side cart ──
+        if (reply.resync && reply.cart_data) {
+            sc.needs_resync(reply);   // calls Sidecart.reset(cart_data)
+            var okA = sc.cart_items.length > 0 && !!sc.el && sc.el.style.display !== 'none';
+            log('updateSideCartInPlace: full-cart reply; side cart rebuilt from the server (' +
+                before + ' → ' + sc.cart_items.length + ' item(s)); ok=' + okA);
+            return okA;
+        }
+
+        // ── Incremental reply: add the row and update the summary ──
+        if (reply.id == null || !reply.currency) {
+            log('updateSideCartInPlace: the reply has no row id or currency: ' +
+                JSON.stringify(reply).substring(0, 400));
+            return false;
+        }
+        var dup = sc.cart_items.some(function (i) {
+            return String(i.item_type) === typeCode && String(i.item_id) === String(tb.itemId);
+        });
+        if (!dup && !add.iso) {
+            log('updateSideCartInPlace: the item\'s currency code is unknown');
+            return false;
+        }
+
+        sc.needs_resync(reply);   // not a resync: only records reply.sync_num
+
+        if (!dup) {
+            sc.add_item_to_list({
+                id:            reply.id,
+                item_type:     typeCode,
+                item_id:       tb.itemId,
+                item_title:    tb.title,
+                item_title2:   null,
+                band_id:       tb.bandId,
+                artist_name:   tb.artist,
+                unit_price:    tb.minPrice,
+                currency:      add.iso,
+                quantity:      1,
+                option_id:     null,
+                option_name:   null,
+                discount_id:   null,
+                discount_type: null,
+                url:           tb.url,
+                art_id:        tb.artId,
+                is_paypalable: true,
+                local_id:      '' + Math.random(),
+            }, before > 0);
+
+            var row = sc.cart_items[sc.cart_items.length - 1];
+            if (row && row.el && !row.el.id) row.el.id = 'sidecart_item_' + reply.id;
+            if (before === 0) sc.show_cart(true, false);
+        }
+
+        delete reply.req_id;   // snarf_cart_summary ignores replies for other requests
+        sc.snarf_cart_summary(reply, true);
+        if (typeof sc.update_packages === 'function') sc.update_packages();
+
+        // The server-rendered rows carry "first" and "last"; keep that true.
+        var rows = Array.from(document.querySelectorAll('#item_list > div.item'));
+        rows.forEach(function (r, i) {
+            r.classList.toggle('first', i === 0);
+            r.classList.toggle('last',  i === rows.length - 1);
+        });
+
+        var shown = !!sc.el && sc.el.style.display !== 'none';
+        var ok = sc.cart_items.length === before + (dup ? 0 : 1) && shown &&
+                 (dup || (rows.length >= 1 && rows[rows.length - 1].isConnected));
+        log('updateSideCartInPlace: incremental reply; side cart now has ' +
+            sc.cart_items.length + ' item(s) (was ' + before + '), summary updated; ok=' + ok);
+        return ok;
+    }
+
+    // Called when a run ends normally on this page.
+    function refreshSideCart(rowText) {
+        if (!lastAdd) {
+            log('refreshSideCart: nothing was added on this page; the side cart was ' +
+                'loaded with the page and is current');
+            return;
+        }
+        var done = false;
+        try { done = updateSideCartInPlace(lastAdd); }
+        catch (e) { log('refreshSideCart: the in-place update threw: ' + e); }
+        if (done) {
+            log('refreshSideCart: the side cart was updated in place (no reload)');
+            return;
+        }
+        log('refreshSideCart: in-place update not possible — reloading instead');
+        reloadToRefreshCart(rowText);
+    }
 
     function reloadToRefreshCart(rowText) {
         var banner = document.getElementById('bc-bulk-banner');
@@ -969,6 +1141,10 @@
                 needsModal: needsModal,
                 currency:   currency,
                 title:      current.title || '(unknown)',
+                // Used only to build the side-cart row (updateSideCartInPlace).
+                artist:     tb.artist || current.artist || '',
+                url:        tb.url || normaliseUrl(location.href),
+                artId:      current.art_id || null,
             };
         } catch (e) {
             log('getTralbumData error: ' + e);
@@ -1115,15 +1291,19 @@
 
         var minPrice = 0;
         var displayCurrency = '';
+        var iso = '';
         try {
             var vm  = ko.dataFor(input);
             var raw = ko.unwrap(vm.absoluteMinCurrency) || '';
             log('readModalMinPrice: absoluteMinCurrency = "' + raw + '"');
             var symMatch = raw.match(/^([^\d]+)/);
             if (symMatch) displayCurrency = symMatch[1].trim();
+            // The text ends with the ISO code, e.g. "€0.50 EUR".
+            var isoMatch = raw.match(/\b([A-Z]{3})\s*$/);
+            if (isoMatch) iso = isoMatch[1];
             minPrice = parseFloat(raw.replace(/[^\d.]/g, '')) || 0;
             log('readModalMinPrice: minPrice=' + minPrice +
-                ' displayCurrency="' + displayCurrency + '"');
+                ' displayCurrency="' + displayCurrency + '" iso="' + iso + '"');
         } catch (e) {
             log('readModalMinPrice: ko.dataFor failed: ' + e);
         }
@@ -1131,7 +1311,7 @@
         await wait(100);
         await closeBuyModal(input, digitalItem);
 
-        return { minPrice: minPrice, displayCurrency: displayCurrency };
+        return { minPrice: minPrice, displayCurrency: displayCurrency, iso: iso };
     }
 
     // ── Cart API ─────────────────────────────────────────────────────────────────
@@ -1456,8 +1636,12 @@
             syncVisibility();
 
             if (contents) {
+                // The rows are inside #item_list, one level below the
+                // contents element, so the whole subtree is watched (this
+                // matters when an item is added in place: see
+                // updateSideCartInPlace).
                 var visObs = new MutationObserver(syncVisibility);
-                visObs.observe(contents, { childList: true, subtree: false });
+                visObs.observe(contents, { childList: true, subtree: true });
             }
 
             var busy = false;
@@ -1625,6 +1809,8 @@
 
     async function processPage(queue, advance, progress) {
 
+        lastAdd = null;
+
         log('Step 1: waiting for script[data-tralbum]…');
         try { await waitForElement('script[data-tralbum]'); }
         catch (_) {
@@ -1687,6 +1873,7 @@
             ' minPrice=' + tb.minPrice + ' currency=' + tb.currency);
 
         var displayCurrency = domSymbol || symbolFromIso(tb.currency);
+        var modalIso = '';
 
         if (tb.needsModal) {
             log('Step 4: reading library minimum from modal…');
@@ -1700,6 +1887,7 @@
             }
             tb.minPrice     = modalResult.minPrice;
             displayCurrency = modalResult.displayCurrency || displayCurrency;
+            modalIso        = modalResult.iso || '';
             log('Step 4: modal minimum = ' + tb.minPrice + ' ' + displayCurrency);
         }
 
@@ -1750,6 +1938,13 @@
                 displayCurrency = symbolFromIso(result.cartCurrency);
                 log('Step 5: display currency from cart response: "' + displayCurrency + '"');
             }
+            // Kept for the side-cart update at the end of the run.
+            lastAdd = {
+                tb:     tb,
+                result: result,
+                iso:    resolveItemIso(tb, modalIso || result.cartCurrency, displayCurrency),
+            };
+            log('Step 5: item currency code for the side cart = "' + lastAdd.iso + '"');
             showBanner('✅ Added' + progressStr + ': "' + tb.title + '" at ' +
                        displayCurrency + tb.minPrice.toFixed(2), '#27ae60');
         } else {
@@ -1828,7 +2023,7 @@
 
     if (!isAlbumOrTrack) return;
 
-    // If this page load follows the reload that refreshes the side cart, the
+    // If this page load follows the fallback reload of the side cart, the
     // earlier banner is put back now, and the status line is put back in
     // Phase 2b (reloadRestore.row).
     var reloadRestore = takeReloadRestore();
@@ -1891,14 +2086,14 @@
         function advanceQueue() {
             if (aborted) { hideAbortButton(); return; }
             if (!queue.length) {
-                var added   = getStat(STAT_ADDED);
                 var summary = buildSummary();
                 clearQueueState();
                 hideAbortButton();
                 showBanner('✅ Done: ' + summary + '.', '#27ae60');
                 log('Queue complete. Summary: ' + summary);
-                // Make the side cart show what the whole run added.
-                if (added > 0) reloadToRefreshCart('');
+                // Make the side cart show what this last page added. (Earlier
+                // pages need nothing: this page was loaded with their items.)
+                refreshSideCart('');
                 return;
             }
             showBanner('➡ Next release… (' + queue.length + ' remaining)');
@@ -1933,10 +2128,11 @@
     //     cannot be read, an amber note says so.
     //   - Once a link is clicked, the sentence is replaced by a status line,
     //     which is updated with the outcome when this page's work is finished.
-    //   - When a run that added something finishes on this page, the page is
-    //     reloaded once (see reloadToRefreshCart); the status line is saved
-    //     and put back, so the links do not reappear and the same release
-    //     cannot be added twice by accident.
+    //   - When a run that added something on this page finishes here, the side
+    //     cart is updated in place (see refreshSideCart). Only if that fails is
+    //     the page reloaded; the status line is then saved and put back, so
+    //     the links do not reappear and the same release cannot be added twice
+    //     by accident.
     //   - The wording is deliberately short ("items", not "releases") so that
     //     the sentence stays on one line even when N has three or more digits.
     //     Tooltips, menu commands and banners still say "release(s)".
@@ -2002,9 +2198,9 @@
             digitalItem.appendChild(row);
         }
 
-        // This page load follows the reload that refreshes the side cart:
-        // show the earlier outcome instead of the links. Setting "started"
-        // also stops the grid prefetch below from changing the line.
+        // This page load follows the fallback reload of the side cart: show
+        // the earlier outcome instead of the links. Setting "started" also
+        // stops the grid prefetch below from changing the line.
         if (reloadRestore && reloadRestore.row) {
             started = true;
             row.textContent = reloadRestore.row;
@@ -2195,7 +2391,6 @@
                 try { q = JSON.parse(GM_getValue(QUEUE_KEY, '[]')); }
                 catch (_) { q = []; }
                 if (!q.length) {
-                    var added   = getStat(STAT_ADDED);
                     var summary = buildSummary();
                     clearQueueState();
                     hideAbortButton();
@@ -2206,9 +2401,10 @@
                         showBanner('✅ Done: ' + summary + '.', '#27ae60');
                     }
                     log('Queue complete. Summary: ' + summary);
-                    // Make the side cart show what was added. The banner and
-                    // the status line are carried over the reload.
-                    if (added > 0) reloadToRefreshCart(row.textContent);
+                    // Make the side cart show what was added. In place if
+                    // possible; otherwise the page is reloaded, with the banner
+                    // and the status line carried over.
+                    refreshSideCart(row.textContent);
                     return;
                 }
                 showBanner('➡ Next release… (' + q.length + ' remaining)');
