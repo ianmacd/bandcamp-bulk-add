@@ -1,15 +1,16 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      7.22
+// @version      7.23
 // @description  Queues every digital release on a Bandcamp /music page and POSTs
 //               each directly to the Bandcamp cart API — no modal interaction
 //               except for NYP releases, where the modal is opened briefly to
 //               read absoluteMinCurrency from the Knockout viewmodel.
 //               NYP detection: freeDownloadPage != null in data-tralbum.
-//               Currency symbol is read directly from the DOM price text rendered
-//               by Bandcamp's own front-end (e.g. "kr 86" → "kr", "£9.99" → "£"),
-//               which is always present and correctly localised before any API call.
+//               Currency symbol is read from the DOM price text. Handles both
+//               leading-symbol ("£9.99") and trailing-symbol ("84 kr") formats.
+//               On individual album/track pages a standalone button is shown so
+//               the script can be triggered without going via /music first.
 //               Already-owned releases are detected and skipped.
 // @author       You
 // @match        *://*.bandcamp.com/music
@@ -29,12 +30,13 @@
 
     const QUEUE_KEY     = 'bc_cart_queue';
     const ACTIVE_KEY    = 'bc_cart_active';
-    const ADVANCE_DELAY = 1500;   // ms to wait after processing a release
-    const SKIP_DELAY    = 1500;   // ms to wait after skipping a release
+    const ADVANCE_DELAY = 1500;
+    const SKIP_DELAY    = 1500;
 
     const path = location.pathname.replace(/\/$/, '');
+    const isAlbumOrTrack = /^\/(album|track)\//.test(path);
 
-    function log(msg) { console.log('[BC-Cart v7.22] ' + msg); }
+    function log(msg) { console.log('[BC-Cart v7.23] ' + msg); }
     function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
 
     function waitForElement(selector, timeoutMs) {
@@ -70,6 +72,17 @@
         log(msg);
     }
 
+    function makeButton(text) {
+        var btn = document.createElement('button');
+        btn.textContent = text;
+        Object.assign(btn.style, {
+            display: 'block', margin: '16px auto', padding: '10px 22px',
+            fontSize: '14px', cursor: 'pointer', border: 'none',
+            borderRadius: '6px', background: '#1da0c3', color: '#fff',
+        });
+        return btn;
+    }
+
     function randomId() {
         return Math.random().toString(36).substring(2, 10) +
                Math.random().toString(36).substring(2, 10);
@@ -84,22 +97,19 @@
         return 'a';
     }
 
-    // Map ISO 4217 codes to display symbols — last-resort fallback only,
-    // when DOM price symbol extraction fails.
+    // ISO 4217 fallback map — used only when DOM extraction fails entirely.
     var ISO_SYMBOLS = {
         USD: '$',    EUR: '€',    GBP: '£',  CAD: 'CA$', AUD: 'A$',
-        JPY: '¥',   CHF: 'CHF ', SEK: 'kr ', NOK: 'kr ', DKK: 'kr '
+        JPY: '¥',   CHF: 'CHF ', SEK: 'kr', NOK: 'kr',  DKK: 'kr'
     };
 
     function currencyDisplay(isoCode) {
         return ISO_SYMBOLS[isoCode] || (isoCode ? isoCode + ' ' : '');
     }
 
-    // Read the formatted price symbol directly from the Digital buy item in the DOM.
-    // Bandcamp renders the price with the correct local symbol before any API call,
-    // e.g. "kr 86" → "kr", "£9.99" → "£", "$7.00" → "$".
-    // We scan candidate elements in order of preference and extract the leading
-    // non-numeric characters from the first price-like string we find.
+    // Read the formatted price symbol from the Digital buy item in the DOM.
+    // Handles both leading-symbol ("£9.99", "€0.50") and trailing-symbol
+    // ("84 kr", "99 kr") formats used by Nordic currencies.
     function readDomPriceSymbol(digitalItem) {
         var candidates = [
             digitalItem.querySelector('.buyItemExtra .buyItemNyp'),
@@ -112,16 +122,25 @@
             var el = candidates[i];
             if (!el) continue;
             var text = el.textContent.trim();
-            // Match a leading symbol immediately before the first digit,
-            // e.g. "£9.99", "kr 86", "$7.00", "€0.50".
-            // The [\s\S]*? allows for label text before the price.
-            var m = text.match(/([^\d]+)\d/);
+            log('readDomPriceSymbol candidate[' + i + ']: "' + text.substring(0, 80) + '"');
+
+            // Leading symbol: "£9.99", "€0.50", "$7.00"
+            var m = text.match(/^([^\d\s][^\d]*?)\s*\d/);
             if (m) {
                 var sym = m[1].trim();
-                // Reject multi-word phrases — a real symbol is short (1–4 chars).
-                if (sym && sym.length <= 5 && !/\s{2,}/.test(sym)) {
-                    log('readDomPriceSymbol: "' + sym + '" from .' + (el.className || el.tagName));
+                if (sym && sym.length <= 5) {
+                    log('readDomPriceSymbol: leading "' + sym + '"');
                     return sym;
+                }
+            }
+
+            // Trailing symbol: "84 kr", "99 NOK" — digit(s), whitespace, then letters
+            var t2 = text.match(/\d[\d.,\s]*\s+([A-Za-z]+)\b/);
+            if (t2) {
+                var sym2 = t2[1].trim();
+                if (sym2 && sym2.length <= 5) {
+                    log('readDomPriceSymbol: trailing "' + sym2 + '"');
+                    return sym2;
                 }
             }
         }
@@ -137,11 +156,6 @@
             if (!tb) return null;
             var current = tb.current || {};
 
-            // freeDownloadPage is non-null when the release is free/NYP —
-            // it can be downloaded for free and only requires the platform
-            // minimum to be added to the library.
-            // When null, the release is a paid purchase and minimum_price is
-            // the enforced floor.
             var isNYP = tb.freeDownloadPage != null;
 
             var minPrice = 0;
@@ -152,8 +166,6 @@
                 else if (!isNaN(mn) && mn > 0) minPrice = mn;
             }
 
-            // tb.currency is not reliably present; used only as a last-resort
-            // fallback for currencyDisplay() if DOM extraction also fails.
             var currency = tb.currency || current.price_currency || '';
 
             log('getTralbumData: freeDownloadPage=' + (tb.freeDownloadPage ? 'SET' : 'null') +
@@ -177,9 +189,6 @@
         }
     }
 
-    // For NYP releases: open the buy modal, wait for Knockout to bind, read
-    // absoluteMinCurrency (the per-release library-addition minimum), then close.
-    // Returns { minPrice, displayCurrency } or null on failure.
     async function readModalMinPrice(digitalItem) {
         var buyBtn = digitalItem.querySelector('button');
         if (!buyBtn) { log('readModalMinPrice: no buy button'); return null; }
@@ -187,7 +196,6 @@
         log('readModalMinPrice: clicking buy button…');
         buyBtn.click();
 
-        // Poll for #userPrice to appear.
         var input = null;
         for (var i = 0; i < 40; i++) {
             await wait(100);
@@ -195,7 +203,7 @@
             if (input) break;
         }
         if (!input) { log('readModalMinPrice: #userPrice never appeared'); return null; }
-        await wait(200); // allow Knockout to finish binding
+        await wait(200);
 
         var minPrice = 0;
         var displayCurrency = '';
@@ -203,8 +211,6 @@
             var vm = ko.dataFor(input);
             var raw = ko.unwrap(vm.absoluteMinCurrency) || '';
             log('readModalMinPrice: absoluteMinCurrency = "' + raw + '"');
-            // raw is e.g. "€0.50 EUR" or "£0.25 GBP" or "kr 0.50 SEK"
-            // Extract the leading symbol(s) before the first digit.
             var symMatch = raw.match(/^([^\d]+)/);
             if (symMatch) displayCurrency = symMatch[1].trim();
             var numeric = raw.replace(/[^\d.]/g, '');
@@ -214,8 +220,6 @@
             log('readModalMinPrice: ko.dataFor failed: ' + e);
         }
 
-        // Close the modal by clicking its own close button — no synthetic
-        // key events, which crash Bandcamp's inject-root-bundle.
         await wait(100);
         var closer =
             document.querySelector('.lightbox-closer') ||
@@ -241,7 +245,6 @@
         return { minPrice: minPrice, displayCurrency: displayCurrency };
     }
 
-    // Low-level POST to /cart/cb.
     function cartRequest(params) {
         return new Promise(function (resolve) {
             var body = params.filter(Boolean).join('&');
@@ -257,14 +260,10 @@
                 },
                 data: body,
                 onload: function (resp) {
-                    log('Cart API response ' + resp.status + ': ' + resp.responseText.substring(0, 1500));
+                    log('Cart API response ' + resp.status + ': ' + resp.responseText.substring(0, 500));
                     var parsed = null;
                     try { parsed = JSON.parse(resp.responseText); } catch (_) {}
-                    resolve({
-                        ok:     resp.status >= 200 && resp.status < 300,
-                        status: resp.status,
-                        parsed: parsed,
-                    });
+                    resolve({ ok: resp.status >= 200 && resp.status < 300, status: resp.status, parsed: parsed });
                 },
                 onerror: function (err) {
                     log('Cart API network error: ' + JSON.stringify(err));
@@ -274,9 +273,6 @@
         });
     }
 
-    // POST req=add to the cart API. Returns { ok, parsed, libraryMin }.
-    // Currency display is handled entirely by the caller using domSymbol,
-    // which is read from the DOM before this function is called.
     async function addToCart(tb) {
         var typeCode = itemTypeCode(tb.itemType);
 
@@ -300,17 +296,100 @@
         return { ok: true, parsed: result.parsed, libraryMin: tb.minPrice };
     }
 
+    // ── Core processing logic (shared by queue mode and single-release mode) ────
+
+    async function processPage(queue, advance) {
+
+        log('Step 1: waiting for script[data-tralbum]…');
+        try { await waitForElement('script[data-tralbum]'); }
+        catch (_) {
+            showBanner('⚠️ No tralbum data — skipping.', '#e67e22');
+            if (advance) setTimeout(advance, SKIP_DELAY);
+            return;
+        }
+        await wait(300);
+
+        log('Step 2: checking for Digital buy item…');
+        var digitalItem = Array.from(document.querySelectorAll('li.buyItem')).find(function (li) {
+            var t = li.querySelector('.buyItemPackageTitle');
+            return t && /digital/i.test(t.textContent);
+        });
+        if (!digitalItem) {
+            showBanner('ℹ️ No Digital option — skipping.', '#8e44ad');
+            if (advance) setTimeout(advance, SKIP_DELAY);
+            return;
+        }
+
+        // Already owned?
+        var alreadyOwned =
+            !!digitalItem.querySelector('.own-item-icon') ||
+            /you own this/i.test(digitalItem.textContent);
+        if (alreadyOwned) {
+            var ownedTitle = document.querySelector('h2.trackTitle') ||
+                             document.querySelector('#name-section h2');
+            var ownedName = ownedTitle ? ownedTitle.textContent.trim() : '(unknown)';
+            showBanner('❤️ Already owned: "' + ownedName + '" — skipping.', '#27ae60');
+            if (advance) setTimeout(advance, SKIP_DELAY);
+            return;
+        }
+
+        // Step 2c: read currency symbol from DOM before any API call.
+        var domSymbol = readDomPriceSymbol(digitalItem);
+        log('Step 2c: DOM price symbol = "' + domSymbol + '"');
+
+        var tb = getTralbumData();
+        if (!tb || !tb.itemId || !tb.itemType) {
+            log('Step 3: missing itemId or itemType');
+            showBanner('⚠️ Could not read release data — skipping.', '#e67e22');
+            if (advance) setTimeout(advance, SKIP_DELAY);
+            return;
+        }
+        var remaining = queue ? ' (' + queue.length + ' left)' : '';
+        log('Step 3: title="' + tb.title + '" type=' + tb.itemType +
+            ' id=' + tb.itemId + ' needsModal=' + tb.needsModal +
+            ' minPrice=' + tb.minPrice + ' currency=' + tb.currency);
+
+        var displayCurrency = domSymbol || currencyDisplay(tb.currency);
+
+        if (tb.needsModal) {
+            log('Step 4: NYP release — reading library minimum from modal…');
+            var modalResult = await readModalMinPrice(digitalItem);
+            if (!modalResult || modalResult.minPrice === 0) {
+                showBanner('⚠️ Could not read price for "' + tb.title + '" — skipping.', '#e67e22');
+                if (advance) setTimeout(advance, SKIP_DELAY);
+                return;
+            }
+            tb.minPrice     = modalResult.minPrice;
+            displayCurrency = modalResult.displayCurrency || displayCurrency;
+            log('Step 4: modal minimum = ' + tb.minPrice + ' ' + displayCurrency);
+        }
+
+        log('Step 5: submitting to cart at ' + tb.minPrice.toFixed(2) + '…');
+        showBanner('🛒 Adding "' + tb.title + '" to cart…');
+
+        var result = await addToCart(tb);
+
+        if (result.ok) {
+            showBanner('✅ Added "' + tb.title + '" at ' + displayCurrency +
+                       tb.minPrice.toFixed(2) + remaining, '#27ae60');
+        } else {
+            var errMsg = '';
+            if (result.parsed && result.parsed.errors) {
+                try { errMsg = result.parsed.errors[0].reason; } catch (_) {}
+            }
+            if (!errMsg) errMsg = 'no detail available';
+            log('Step 5 FAILED: ' + errMsg);
+            showBanner('⚠️ Failed for "' + tb.title + '": ' + errMsg, '#e67e22');
+        }
+
+        if (advance) setTimeout(advance, ADVANCE_DELAY);
+    }
+
     // ── Phase 1: /music page ─────────────────────────────────────────────────────
 
     if (path === '/music') {
         waitForElement('#music-grid').then(function (grid) {
-            var btn = document.createElement('button');
-            btn.textContent = '🛒 Add All Digital Releases to Cart';
-            Object.assign(btn.style, {
-                display: 'block', margin: '16px auto', padding: '10px 22px',
-                fontSize: '14px', cursor: 'pointer', border: 'none',
-                borderRadius: '6px', background: '#1da0c3', color: '#fff',
-            });
+            var btn = makeButton('🛒 Add All Digital Releases to Cart');
             grid.parentNode.insertBefore(btn, grid);
             GM_registerMenuCommand('🛒 Add All Digital Releases to Cart', function () { btn.click(); });
 
@@ -335,115 +414,52 @@
         return;
     }
 
-    // ── Phase 2: individual release page ────────────────────────────────────────
+    // ── Phase 2a: queue mode (navigated here from /music) ───────────────────────
 
-    if (GM_getValue(ACTIVE_KEY, '') !== '1') return;
+    if (isAlbumOrTrack && GM_getValue(ACTIVE_KEY, '') === '1') {
+        var queue;
+        try { queue = JSON.parse(GM_getValue(QUEUE_KEY, '[]')); } catch (_) { queue = []; }
+        if (queue.length && queue[0] === location.href) queue.shift();
+        GM_setValue(QUEUE_KEY, JSON.stringify(queue));
 
-    var queue;
-    try { queue = JSON.parse(GM_getValue(QUEUE_KEY, '[]')); } catch (_) { queue = []; }
-    if (queue.length && queue[0] === location.href) queue.shift();
-    GM_setValue(QUEUE_KEY, JSON.stringify(queue));
-
-    function advance() {
-        if (!queue.length) {
-            GM_deleteValue(QUEUE_KEY);
-            GM_deleteValue(ACTIVE_KEY);
-            showBanner('✅ All releases processed!', '#27ae60');
-            return;
+        function advance() {
+            if (!queue.length) {
+                GM_deleteValue(QUEUE_KEY);
+                GM_deleteValue(ACTIVE_KEY);
+                showBanner('✅ All releases processed!', '#27ae60');
+                return;
+            }
+            showBanner('➡ Next release… (' + queue.length + ' remaining)');
+            setTimeout(function () { location.href = queue[0]; }, 500);
         }
-        showBanner('➡ Next release… (' + queue.length + ' remaining)');
-        setTimeout(function () { location.href = queue[0]; }, 500);
+
+        processPage(queue, advance);
+        return;
     }
 
-    async function processPage() {
+    // ── Phase 2b: single-release mode (navigated directly to an album/track) ────
 
-        log('Step 1: waiting for script[data-tralbum]…');
-        try { await waitForElement('script[data-tralbum]'); }
-        catch (_) {
-            showBanner('⚠️ No tralbum data — skipping. (' + queue.length + ' remaining)', '#e67e22');
-            setTimeout(advance, SKIP_DELAY); return;
-        }
-        await wait(300);
+    if (isAlbumOrTrack) {
+        waitForElement('li.buyItem').then(function () {
+            // Inject a button into the purchase section so the user can trigger
+            // addition of just this release without going via /music first.
+            var anchor = document.querySelector('.tralbumData') ||
+                         document.querySelector('#pgBd') ||
+                         document.querySelector('body');
+            var btn = makeButton('🛒 Add This Release to Cart');
+            btn.style.margin = '12px 0';
+            if (anchor) anchor.insertBefore(btn, anchor.firstChild);
 
-        log('Step 2: checking for Digital buy item…');
-        var digitalItem = Array.from(document.querySelectorAll('li.buyItem')).find(function (li) {
-            var t = li.querySelector('.buyItemPackageTitle');
-            return t && /digital/i.test(t.textContent);
+            GM_registerMenuCommand('🛒 Add This Release to Cart', function () { btn.click(); });
+
+            btn.addEventListener('click', function () {
+                btn.disabled = true;
+                btn.style.opacity = '0.5';
+                processPage(null, null);
+            });
+        }).catch(function () {
+            // No buyItem found — not a purchasable page, do nothing.
         });
-        if (!digitalItem) {
-            showBanner('ℹ️ No Digital option — skipping. (' + queue.length + ' remaining)', '#8e44ad');
-            setTimeout(advance, SKIP_DELAY); return;
-        }
-
-        // Step 2b: check whether we already own this release.
-        var alreadyOwned =
-            !!digitalItem.querySelector('.own-item-icon') ||
-            /you own this/i.test(digitalItem.textContent);
-        if (alreadyOwned) {
-            var ownedTitle = document.querySelector('h2.trackTitle') ||
-                             document.querySelector('#name-section h2');
-            var ownedName = ownedTitle ? ownedTitle.textContent.trim() : '(unknown)';
-            showBanner('❤️ Already owned: "' + ownedName + '" — skipping. (' + queue.length + ' remaining)', '#27ae60');
-            setTimeout(advance, SKIP_DELAY); return;
-        }
-
-        // Step 2c: read the currency symbol from the DOM price text before any
-        // API call — Bandcamp renders this correctly for every locale.
-        var domSymbol = readDomPriceSymbol(digitalItem);
-        log('Step 2c: DOM price symbol = "' + domSymbol + '"');
-
-        var tb = getTralbumData();
-        if (!tb || !tb.itemId || !tb.itemType) {
-            log('Step 3: missing itemId or itemType');
-            showBanner('⚠️ Could not read release data — skipping. (' + queue.length + ' remaining)', '#e67e22');
-            setTimeout(advance, SKIP_DELAY); return;
-        }
-        log('Step 3: title="' + tb.title + '" type=' + tb.itemType +
-            ' id=' + tb.itemId + ' needsModal=' + tb.needsModal +
-            ' minPrice=' + tb.minPrice + ' currency=' + tb.currency);
-
-        // displayCurrency: DOM symbol is the primary source; ISO map is the
-        // fallback in case readDomPriceSymbol found nothing.
-        var displayCurrency = domSymbol || currencyDisplay(tb.currency);
-
-        // Step 4: NYP releases only — open the modal to read absoluteMinCurrency
-        // from the Knockout viewmodel, then close it before any API call.
-        // The modal also provides a reliable displayCurrency for NYP releases.
-        if (tb.needsModal) {
-            log('Step 4: NYP release — reading library minimum from modal…');
-            var modalResult = await readModalMinPrice(digitalItem);
-            if (!modalResult || modalResult.minPrice === 0) {
-                showBanner('⚠️ Could not read price for "' + tb.title + '" — skipping. (' + queue.length + ' remaining)', '#e67e22');
-                setTimeout(advance, SKIP_DELAY); return;
-            }
-            tb.minPrice = modalResult.minPrice;
-            // Prefer the modal symbol (from absoluteMinCurrency) over the DOM
-            // symbol for NYP releases, as it is the most precisely formatted.
-            displayCurrency = modalResult.displayCurrency || displayCurrency;
-            log('Step 4: modal minimum = ' + tb.minPrice + ' ' + displayCurrency);
-        }
-
-        log('Step 5: submitting to cart at ' + tb.minPrice.toFixed(2) + '…');
-        showBanner('🛒 Adding "' + tb.title + '" to cart…');
-
-        var result = await addToCart(tb);
-
-        if (result.ok) {
-            showBanner('✅ Added "' + tb.title + '" at ' + displayCurrency +
-                       result.libraryMin.toFixed(2) + ' (' + queue.length + ' left)', '#27ae60');
-        } else {
-            var errMsg = '';
-            if (result.parsed && result.parsed.errors) {
-                try { errMsg = result.parsed.errors[0].reason; } catch (_) {}
-            }
-            if (!errMsg) errMsg = 'no detail available';
-            log('Step 5 FAILED: ' + errMsg);
-            showBanner('⚠️ Failed for "' + tb.title + '": ' + errMsg, '#e67e22');
-        }
-
-        setTimeout(advance, ADVANCE_DELAY);
     }
-
-    processPage();
 
 })();
