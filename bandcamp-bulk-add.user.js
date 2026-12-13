@@ -1,12 +1,12 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      3.7
+// @version      4.0
 // @description  On a Bandcamp artist /music page, queues every digital release
-//               and opens the native "Buy Now" modal for each one in sequence,
-//               automatically entering the correct minimum purchase price and
-//               clicking the checkout button. Handles fixed price, NYP with
-//               artist-set floor, and NYP with no minimum.
+//               and navigates to each one in turn. On each release page, finds
+//               the Digital buy option, enters the correct minimum price, and
+//               clicks the checkout button. Handles fixed price, NYP with a
+//               floor, NYP with no minimum, and genuinely free releases.
 // @author       You
 // @match        *://*.bandcamp.com/music
 // @match        *://*.bandcamp.com/album/*
@@ -21,13 +21,17 @@
 (function () {
     'use strict';
 
-    // ─── Configuration ───────────────────────────────────────────────────────────
+    // ── Configuration ─────────────────────────────────────────────────────────────
     const QUEUE_KEY     = 'bc_cart_queue';
     const ACTIVE_KEY    = 'bc_cart_active';
-    const ADVANCE_DELAY = 8000; // ms to wait after clicking checkout before moving on.
+    const ADVANCE_DELAY = 9000; // ms after clicking checkout before moving to next
     // ─────────────────────────────────────────────────────────────────────────────
 
-    const path = location.pathname.replace(/\/$/, '');
+    // ── Utilities ─────────────────────────────────────────────────────────────────
+
+    function qs(selector, scope) {
+        return (scope || document).querySelector(selector);
+    }
 
     function wait(ms) {
         return new Promise(resolve => setTimeout(resolve, ms));
@@ -35,276 +39,339 @@
 
     function waitForElement(selector, timeoutMs = 12000) {
         return new Promise((resolve, reject) => {
-            const existing = document.querySelector(selector);
-            if (existing) { resolve(existing); return; }
-            const observer = new MutationObserver(() => {
-                const el = document.querySelector(selector);
-                if (el) { observer.disconnect(); resolve(el); }
+            const el = qs(selector);
+            if (el) { resolve(el); return; }
+            const obs = new MutationObserver(() => {
+                const el = qs(selector);
+                if (el) { obs.disconnect(); resolve(el); }
             });
-            observer.observe(document.body, { childList: true, subtree: true });
-            setTimeout(() => {
-                observer.disconnect();
-                reject(new Error(`Timeout: ${selector}`));
-            }, timeoutMs);
+            obs.observe(document.body, { childList: true, subtree: true });
+            setTimeout(() => { obs.disconnect(); reject(new Error('Timeout: ' + selector)); }, timeoutMs);
         });
     }
 
-    function showBanner(msg, colour = '#1da0c3') {
-        let banner = document.getElementById('bc-bulk-cart-banner');
-        if (!banner) {
-            banner = document.createElement('div');
-            banner.id = 'bc-bulk-cart-banner';
-            Object.assign(banner.style, {
-                position:     'fixed',
-                bottom:       '16px',
-                right:        '16px',
-                zIndex:       '999999',
-                color:        '#fff',
-                fontFamily:   'sans-serif',
-                fontSize:     '13px',
-                padding:      '10px 16px',
-                borderRadius: '6px',
-                boxShadow:    '0 2px 8px rgba(0,0,0,0.35)',
-                maxWidth:     '340px',
-                lineHeight:   '1.4',
+    function showBanner(msg, colour) {
+        colour = colour || '#1da0c3';
+        let el = qs('#bc-bulk-banner');
+        if (!el) {
+            el = document.createElement('div');
+            el.id = 'bc-bulk-banner';
+            Object.assign(el.style, {
+                position: 'fixed', bottom: '16px', right: '16px', zIndex: '999999',
+                color: '#fff', fontFamily: 'sans-serif', fontSize: '13px',
+                padding: '10px 16px', borderRadius: '6px', maxWidth: '360px',
+                lineHeight: '1.45', boxShadow: '0 2px 10px rgba(0,0,0,0.4)',
             });
-            document.body.appendChild(banner);
+            document.body.appendChild(el);
         }
-        banner.style.background = colour;
-        banner.textContent = msg;
+        el.style.background = colour;
+        el.textContent = msg;
+        console.log('[BC-Cart]', msg);
     }
 
-    // Use Bandcamp's own page-level jQuery $ to set #userPrice.               // ← KEY FIX
-    // The working BC: do free downloads script uses $() throughout —           // ← KEY FIX
-    // jQuery's .click() fires regardless of visibility or disabled state,      // ← KEY FIX
-    // unlike native DOM .click() which respects both.                          // ← KEY FIX
-    function setPriceInput(value) {
-        const el = $('#userPrice');                                              // ← KEY FIX
-        if (!el || el.length === 0) return false;                               // ← KEY FIX
-        el[0].value = value;                                                    // ← KEY FIX
-        el[0].dispatchEvent(new UIEvent('change', {                             // ← KEY FIX
-            view: window, bubbles: true, cancelable: true                       // ← KEY FIX
-        }));                                                                    // ← KEY FIX
+    // Set #userPrice exactly as the confirmed-working reference script does.   [^1]
+    // Plain assignment + UIEvent("change") — no React prototype tricks needed.
+    function setPriceAndFire(value) {
+        const el = qs('#userPrice');
+        if (!el) { console.warn('[BC-Cart] #userPrice not found'); return false; }
+        el.value = value;
+        el.dispatchEvent(new UIEvent('change', { view: window, bubbles: true, cancelable: true }));
         return true;
     }
 
-    // Click the checkout and free-download buttons via Bandcamp's jQuery.      // ← KEY FIX
-    // Mirrors the exact sequence in BC: do free downloads [^1]:     // ← KEY FIX
-    // both clicks fire unconditionally — whichever button is absent is a no-op.
-    function fireCheckoutClicks() {                                             // ← KEY FIX
-        $('.download-panel-free-download-link').click();                        // ← KEY FIX
-        $('#downloadButtons_download button.download-panel-checkout-button').click(); // ← KEY FIX
-    }                                                                           // ← KEY FIX
+    // ── Phase 1: /music page ──────────────────────────────────────────────────────
+    const path = location.pathname.replace(/\/$/, '');
 
-    // Read the minimum price from Bandcamp's validation message after entering 0.
-    // Returns the minimum as a string (e.g. "0.50"), or "0" if none found.
-    function parseValidationMinimum() {
-        const modal = document.querySelector(
-            '.download-panel-container, #downloadButtons_download, [class*="download-panel"]'
-        ) || document.body;
-
-        for (const el of modal.querySelectorAll('*')) {
-            if (el.children.length > 0) continue; // leaf nodes only
-            const text = el.textContent.trim();
-            if (!text) continue;
-            if (/minimum|at least|name a price/i.test(text)) {
-                const match = text.match(/\d+\.?\d*/);
-                if (match) {
-                    const val = parseFloat(match[0]);
-                    if (val > 0) return val.toFixed(2);
-                }
-            }
-        }
-        return '0';
-    }
-
-    // ════════════════════════════════════════════════════════════════════════════
-    // PHASE 1 — /music page: collect release URLs and inject the trigger button
-    // ════════════════════════════════════════════════════════════════════════════
     if (path === '/music') {
 
-        waitForElement('#music-grid').then(grid => {
+        waitForElement('#music-grid').then(function (grid) {
 
+            // Inject trigger button above the grid
             const btn = document.createElement('button');
             btn.textContent = '🛒 Add All Digital Releases to Cart';
             Object.assign(btn.style, {
-                display:      'block',
-                margin:       '16px auto',
-                padding:      '10px 20px',
-                fontSize:     '14px',
-                cursor:       'pointer',
-                background:   '#1da0c3',
-                color:        '#fff',
-                border:       'none',
-                borderRadius: '6px',
+                display: 'block', margin: '16px auto', padding: '10px 22px',
+                fontSize: '14px', cursor: 'pointer', border: 'none',
+                borderRadius: '6px', background: '#1da0c3', color: '#fff',
             });
             grid.parentNode.insertBefore(btn, grid);
+            GM_registerMenuCommand('🛒 Add All Digital Releases to Cart', function () { btn.click(); });
 
-            GM_registerMenuCommand('🛒 Add All Digital Releases to Cart', () => btn.click());
-
-            btn.addEventListener('click', () => {
-                const cards = Array.from(
-                    document.querySelectorAll('#music-grid li[data-item-id] a[href]')
-                );
-                if (cards.length === 0) {
-                    showBanner('⚠️ No release cards found in #music-grid.', '#c0392b');
+            btn.addEventListener('click', function () {
+                // Collect all unique release URLs from the grid
+                const anchors = Array.from(document.querySelectorAll('#music-grid li[data-item-id] a[href]'));
+                if (!anchors.length) {
+                    showBanner('⚠️ No releases found in #music-grid.', '#c0392b');
                     return;
                 }
-                const origin = location.origin;
-                const urls = [
-                    ...new Set(
-                        cards
-                            .map(a => { try { return new URL(a.href, origin).href; } catch { return null; } })
-                            .filter(Boolean)
-                    )
-                ];
+                const seen = {};
+                const urls = [];
+                anchors.forEach(function (a) {
+                    try {
+                        const url = new URL(a.href, location.origin).href;
+                        if (!seen[url]) { seen[url] = true; urls.push(url); }
+                    } catch (_) {}
+                });
                 GM_setValue(QUEUE_KEY,  JSON.stringify(urls));
                 GM_setValue(ACTIVE_KEY, '1');
-                showBanner(`▶ Starting queue of ${urls.length} release(s)…`);
-                setTimeout(() => { location.href = urls[0]; }, 800);
+                showBanner('▶ Queued ' + urls.length + ' release(s). Starting…');
+                setTimeout(function () { location.href = urls[0]; }, 800);
             });
 
-        }).catch(() => console.warn('[BC Cart] #music-grid not found on /music page.'));
+        }).catch(function () {
+            console.warn('[BC-Cart] #music-grid not found.');
+        });
 
-        return;
+        return; // nothing else to do on /music
     }
 
-    // ════════════════════════════════════════════════════════════════════════════
-    // PHASE 2 — Individual release page
-    // ════════════════════════════════════════════════════════════════════════════
+    // ── Phase 2: individual release page ─────────────────────────────────────────
 
     if (GM_getValue(ACTIVE_KEY, '') !== '1') return;
 
-    let queue;
+    var queue;
     try { queue = JSON.parse(GM_getValue(QUEUE_KEY, '[]')); }
-    catch { queue = []; }
+    catch (_) { queue = []; }
 
+    // Remove this page from the front of the queue (we are now on it)
     if (queue.length && queue[0] === location.href) queue.shift();
     GM_setValue(QUEUE_KEY, JSON.stringify(queue));
 
     function advance() {
-        if (queue.length === 0) {
+        if (!queue.length) {
             GM_deleteValue(QUEUE_KEY);
             GM_deleteValue(ACTIVE_KEY);
-            showBanner('✅ All digital releases processed!', '#27ae60');
+            showBanner('✅ All releases processed!', '#27ae60');
             return;
         }
-        showBanner(`➡ Moving to next release… (${queue.length} left)`);
-        setTimeout(() => { location.href = queue[0]; }, 600);
+        showBanner('➡ Next release… (' + queue.length + ' remaining)');
+        setTimeout(function () { location.href = queue[0]; }, 700);
     }
 
-    async function triggerDigitalBuy() {
+    // ── Read release type from data-tralbum ──────────────────────────────────────
+    // is_set_price: 1 = fixed price, 0 = name your price
+    // minimum_price: the actual floor for fixed-price items (0 for NYP)
+    function readTralbum() {
+        try {
+            const scriptEl = qs('script[data-tralbum]');
+            if (!scriptEl) return null;
+            return JSON.parse(scriptEl.getAttribute('data-tralbum'));
+        } catch (_) { return null; }
+    }
 
-        // 1. Wait for buy items to render
+    // ── Scan the modal for Bandcamp's own "minimum price" validation message ──────
+    // Bandcamp renders text such as "the minimum price is $0.50" or
+    // "enter a price of at least $1" when you submit 0 on a NYP-with-floor item.
+    function parseModalMinimum() {
+        const modal = qs('.download-panel-container, #downloadButtons_download') || document.body;
+        const leaves = Array.from(modal.querySelectorAll('*')).filter(function (el) {
+            return el.children.length === 0 && el.textContent.trim().length > 0;
+        });
+        for (var i = 0; i < leaves.length; i++) {
+            const text = leaves[i].textContent.trim();
+            if (/minimum|at least|name a price/i.test(text)) {
+                const m = text.match(/[\d]+\.?\d*/);
+                if (m) {
+                    const v = parseFloat(m[0]);
+                    if (v > 0) return v.toFixed(2);
+                }
+            }
+        }
+        return null;
+    }
+
+    // ── Click checkout, guarding on the display-check the reference script uses ──
+    // The reference script checks #downloadButtons_download.style.display != 'none'
+    // before clicking. [^1] When the container is hidden, Bandcamp
+    // requires an email address first. We fill a placeholder postcode so the
+    // button becomes clickable, then click.
+    function clickCheckout() {
+        const container = qs('#downloadButtons_download');
+        if (!container) {
+            console.warn('[BC-Cart] #downloadButtons_download not found');
+            return false;
+        }
+
+        if (container.style.display !== 'none') {
+            // Normal path — container is visible, click directly
+            const btn = qs('button.download-panel-checkout-button', container);
+            if (btn) { btn.click(); return true; }
+            console.warn('[BC-Cart] checkout button not found inside container');
+            return false;
+        }
+
+        // Email-required path — fill postcode so button appears, then click
+        console.log('[BC-Cart] email required path');
+        const postcode = qs('#fan_email_postalcode');
+        if (postcode) postcode.value = '1';
+        const emailField = qs('#fan_email_address');
+        if (emailField) emailField.focus();
+        // After filling postcode the container should become visible
+        setTimeout(function () {
+            const btn = qs('button.download-panel-checkout-button');
+            if (btn) btn.click();
+        }, 600);
+        return true;
+    }
+
+    // ── Main per-page logic ───────────────────────────────────────────────────────
+    async function processReleasePage() {
+
+        // 1. Wait for buyItems to render
         try { await waitForElement('li.buyItem'); }
-        catch {
+        catch (_) {
             showBanner('⚠️ Buy items did not load — skipping.', '#e67e22');
             advance(); return;
         }
 
-        // 2. Find the digital buyItem
-        const buyItems    = Array.from(document.querySelectorAll('li.buyItem'));
-        const digitalItem = buyItems.find(li => {
-            const t = li.querySelector('.buyItemPackageTitle');
-            return t && /digital/i.test(t.textContent);
+        // 2. Find the Digital buyItem
+        const allBuyItems = Array.from(document.querySelectorAll('li.buyItem'));
+        const digitalItem = allBuyItems.find(function (li) {
+            const title = qs('.buyItemPackageTitle', li);
+            return title && /digital/i.test(title.textContent);
         });
 
         if (!digitalItem) {
-            showBanner('ℹ️ No digital option on this page — skipping.', '#8e44ad');
+            showBanner('ℹ️ No Digital option found — skipping.', '#8e44ad');
             advance(); return;
         }
 
-        const titleText = digitalItem.querySelector('.buyItemPackageTitle')?.textContent.trim();
+        const title = (qs('.buyItemPackageTitle', digitalItem) || {}).textContent || '(unknown)';
 
-        // 3. Detect release type from the compound button text.
-        //    "name your price" → NYP
-        //    "free download"   → free (no price input will appear)
-        //    anything else     → fixed price
-        const compoundBtn = digitalItem.querySelector('h4.ft.compound-button, .ft.compound-button');
-        const btnText     = compoundBtn?.textContent?.toLowerCase() ?? '';
-        const isNYP       = btnText.includes('name your price');
-        const isFree      = btnText.includes('free download');
+        // 3. Determine release type.
+        //
+        //    Primary signal: data-tralbum is_set_price field.
+        //      is_set_price = 1 → fixed price  (minimum_price is reliable)
+        //      is_set_price = 0 → NYP           (minimum_price is always 0, useless)
+        //
+        //    Secondary signal (belt-and-braces): text of the compound button.
+        //      Contains "name your price" → NYP
+        //      Contains "free download"   → free (no price input will appear)
+        //
+        //    We use BOTH signals together. If either says NYP, treat as NYP.
 
-        // 4. Handle genuinely free releases — no modal or price input appears.
+        const tralbum    = readTralbum();
+        const current    = tralbum && tralbum.current;
+        const isSetPrice = current && current.is_set_price === 1;
+
+        const compoundBtn = qs('h4.ft.compound-button, .ft.compound-button', digitalItem);
+        const btnText     = ((compoundBtn && compoundBtn.textContent) || '').toLowerCase();
+        const textSaysNYP = btnText.includes('name your price');
+        const textSaysFree= btnText.includes('free download');
+
+        const isFixed = isSetPrice && !textSaysNYP;
+        const isNYP   = !isFixed && !textSaysFree;
+        const isFree  = textSaysFree && !isSetPrice;
+
+        // 4. Find the buy button SCOPED to digitalItem.
+        //    We scope deliberately to avoid matching the "Send as Gift" button
+        //    which also lives on the page. The gift button has a different role
+        //    but may share some classes — scoping to digitalItem is the safe guard.
+        //
+        //    Note: we do NOT use a global $('button.buy-link.download-link') as
+        //    that risks hitting the gift button if it appears first in the DOM.
+        const buyBtn =
+            qs('button.buy-link.download-link', digitalItem) ||
+            qs('button.download-link',          digitalItem) ||
+            qs('button[class*="buy"]',           digitalItem) ||
+            (compoundBtn && qs('button', compoundBtn));
+
+        // 5. Handle genuinely free releases — no price input appears.
         if (isFree) {
-            showBanner(`📥 Free release — "${titleText}" (${queue.length} left after this)`);
-            const freeBtn =
-                digitalItem.querySelector('button.buy-link.download-link') ||
-                digitalItem.querySelector('button.download-link')           ||
-                compoundBtn?.querySelector('button');
-            if (freeBtn) freeBtn.click();
+            showBanner('📥 Free release: "' + title + '" — downloading…');
+            if (buyBtn) buyBtn.click();
             setTimeout(advance, ADVANCE_DELAY);
             return;
         }
 
-        // 5. For fixed-price items, read minimum_price from data-tralbum.
-        //    Reliable for fixed-price only — always 0 for NYP items.
-        let fixedMinPrice = null;
-        if (!isNYP) {
-            try {
-                const scriptEl = document.querySelector('script[data-tralbum]');
-                const tralbum  = JSON.parse(scriptEl.getAttribute('data-tralbum'));
-                const minimum  = parseFloat(tralbum?.current?.minimum_price);
-                if (!isNaN(minimum) && minimum > 0) {
-                    fixedMinPrice = minimum.toFixed(2);
-                }
-            } catch (e) {
-                console.warn('[BC Cart] Could not read data-tralbum:', e);
-            }
+        if (!buyBtn) {
+            showBanner('⚠️ Buy button not found in Digital item — skipping.', '#e67e22');
+            advance(); return;
         }
 
-        // 6. Click the Buy Now / Name Your Price button to open the modal.
-        //    Use Bandcamp's jQuery $ for the click [^1].
-        showBanner(`🛒 Opening modal for "${titleText}"…`);
-        $('button.buy-link.download-link').click();                             // ← KEY FIX
+        // 6. For fixed-price items, read the minimum from data-tralbum now,
+        //    before we open the modal (the field is gone once modal is open).
+        var fixedMin = null;
+        if (isFixed && current) {
+            const v = parseFloat(current.minimum_price);
+            if (!isNaN(v) && v > 0) fixedMin = v.toFixed(2);
+        }
 
-        // 7. Wait for the price input to appear, then set price and click.
+        // 7. Click the buy button (scoped) to open the price modal.
+        showBanner('🛒 Opening modal for "' + title + '"…');
+        buyBtn.click();
+
+        // 8. Wait for #userPrice to appear.
         try { await waitForElement('#userPrice'); }
-        catch {
+        catch (_) {
             showBanner('⚠️ Price input did not appear — skipping.', '#e67e22');
             advance(); return;
         }
 
-        if (!isNYP) {
-            // ── PATH A: Fixed price ──────────────────────────────────────────
-            const price = fixedMinPrice ?? '0';
-            showBanner(`💰 Fixed — entering ${price} for "${titleText}" (${queue.length} left after this)`);
+        // Short settle delay before touching the input
+        await wait(300);
 
-            await wait(300);
-            setPriceInput(price);
-            await wait(500);
+        if (isFixed) {
+            // ── Fixed price path ─────────────────────────────────────────────
+            // minimum_price from data-tralbum is the correct floor.
+            const price = fixedMin || '0';
+            showBanner('💰 Fixed price ' + price + ' — "' + title + '" (' + queue.length + ' left after this)');
+            setPriceAndFire(price);
 
-            showBanner(`🛒 Clicking Add to Cart for "${titleText}"…`);
-            fireCheckoutClicks();                                                // ← KEY FIX
+            // Wait for React to validate and enable the checkout button
+            await wait(700);
+            showBanner('🛒 Clicking Add to Cart for "' + title + '"…');
+            clickCheckout();
 
         } else {
-            // ── PATH B: NYP — two-pass with fixed delays ─────────────────────
-            // Pass 1: enter 0 to trigger Bandcamp's own validation message
-            await wait(300);
-            setPriceInput('0');
+            // ── NYP path — two-pass ──────────────────────────────────────────
+            //
+            // Pass 1: enter 0. Bandcamp will either:
+            //   a) Show a validation message with the minimum (NYP-with-floor)
+            //   b) Show the free download link (NYP-no-minimum)
+            //
+            // We wait 800ms (matching working script timing) then scan for
+            // the validation message. If found, re-enter the minimum and
+            // proceed to checkout. If not found, try the free download link.
 
-            // Wait for Bandcamp to render validation text (NYP-with-floor)
-            // or the free download link (NYP-no-minimum)
+            showBanner('🔍 NYP: probing minimum for "' + title + '"…');
+            setPriceAndFire('0');
+
+            // Wait for Bandcamp's validation to render
             await wait(800);
 
-            const minimum = parseValidationMinimum();
+            // Check for free download link first
+            const freeLink = qs('.download-panel-free-download-link');
 
-            if (minimum !== '0') {
-                showBanner(`💰 NYP minimum is ${minimum} — "${titleText}" (${queue.length} left after this)`);
-                setPriceInput(minimum);
-                await wait(500);
+            if (freeLink) {
+                // NYP-no-minimum: free download link appeared
+                showBanner('📥 NYP free: "' + title + '" (' + queue.length + ' left after this)');
+                freeLink.click();
+
             } else {
-                showBanner(`📥 Free NYP — entering 0 for "${titleText}" (${queue.length} left after this)`);
-            }
+                // Try to parse the minimum from the validation message
+                const minimum = parseModalMinimum();
 
-            showBanner(`🛒 Clicking checkout for "${titleText}"…`);
-            fireCheckoutClicks();                                                // ← KEY FIX
+                if (minimum) {
+                    showBanner('💰 NYP minimum ' + minimum + ' — "' + title + '" (' + queue.length + ' left after this)');
+                    setPriceAndFire(minimum);
+                    await wait(700);
+                    showBanner('🛒 Clicking Add to Cart for "' + title + '"…');
+                    clickCheckout();
+                } else {
+                    // No validation message and no free link — price of 0 was
+                    // accepted. Try checkout; if the container is hidden, the
+                    // email path inside clickCheckout() will handle it.
+                    showBanner('🛒 NYP at 0 — clicking checkout for "' + title + '"…');
+                    clickCheckout();
+                }
+            }
         }
 
-        // 8. Advance to the next release after the configured delay
+        // 9. Advance to the next release after the configured delay
         setTimeout(advance, ADVANCE_DELAY);
     }
 
-    triggerDigitalBuy();
+    processReleasePage();
 
 })();
