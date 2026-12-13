@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      5.6
+// @version      5.7
 // @description  Queues every digital release on a Bandcamp /music page and adds
 //               each to the cart at the correct minimum price.
 //               Requires AdGuard Popup Blocker to be disabled for bandcamp.com.
@@ -25,7 +25,7 @@
 
     const path = location.pathname.replace(/\/$/, '');
 
-    function log(msg) { console.log('[BC-Cart v5.6] ' + msg); }
+    function log(msg) { console.log('[BC-Cart v5.7] ' + msg); }
     function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
 
     function waitForElement(selector, timeoutMs) {
@@ -49,7 +49,6 @@
             if (!c) { reject(new Error('No #downloadButtons_download')); return; }
             log('Step 8: container display="' + c.style.display + '"');
             if (c.style.display !== 'none') { log('Step 8: already visible.'); resolve(c); return; }
-            // Observe the container itself (not document.body) for style changes
             var obs = new MutationObserver(function () {
                 var c = document.querySelector('#downloadButtons_download');
                 if (!c) { obs.disconnect(); reject(new Error('Container left DOM')); return; }
@@ -93,7 +92,16 @@
         if (document.getElementById('bc-cart-helper')) return;
         var script = document.createElement('script');
         script.id = 'bc-cart-helper';
-        // Built as array to avoid any template-literal nesting issues
+        // KEY FIX v5.7:                                                          // ← FIX
+        // validate_display_price() reads price via its own DOM parsing pipeline,  // ← FIX
+        // not directly from the userPrice observable we wrote. When we set        // ← FIX
+        // userPrice(7) directly, the DOM and observable are inconsistent.         // ← FIX
+        // Fix: fire an InputEvent FIRST so tko's textInput binding parses the     // ← FIX
+        // DOM string "7.00" and pushes it through the normal pipeline into the    // ← FIX
+        // observable. THEN call validate_display_price(), which now finds DOM     // ← FIX
+        // and observable consistent and passes.                                   // ← FIX
+        // Note: textInput binding does NOT check isTrusted — only the change      // ← FIX
+        // event binding does. So the InputEvent works even from injected code.    // ← FIX
         script.textContent = [
             '(function() {',
             '  window.addEventListener("bc-cart-set-price", function(e) {',
@@ -105,33 +113,59 @@
             '        window.dispatchEvent(new CustomEvent("bc-cart-price-result", { detail: { ok: false, error: "no #userPrice" } }));',
             '        return;',
             '      }',
+            '',
+            '      // Step A: set the DOM value',
             '      input.value = price.toFixed(2);',
+            '      result.detail += "DOM value set to " + input.value + "; ";',
+            '',
+            '      // Step B: fire InputEvent so tko textInput binding parses    ',
+            '      // the DOM string into the userPrice observable normally.      ',
+            '      // textInput binding does NOT check isTrusted.                 ',
+            '      input.dispatchEvent(new InputEvent("input", {',
+            '        bubbles: true,',
+            '        cancelable: true,',
+            '        inputType: "insertText",',
+            '        data: price.toFixed(2)',
+            '      }));',
+            '      result.detail += "InputEvent fired; ";',
+            '',
+            '      // Step C: read back the observable to confirm it was set     ',
+            '      var vm = null;',
+            '      if (window.ko) {',
+            '        var ctx = window.ko.contextFor(input);',
+            '        if (ctx) vm = ctx.$data;',
+            '      }',
+            '      if (vm && typeof vm.userPrice === "function") {',
+            '        result.userPriceWritten = true;',
+            '        result.detail += "userPrice() after InputEvent = " + vm.userPrice() + "; ";',
+            '        // If textInput binding did not update it, force-write it now',
+            '        if (vm.userPrice() !== price) {',
+            '          vm.userPrice(price);',
+            '          result.detail += "force-wrote userPrice(" + price + "); ";',
+            '        }',
+            '      }',
+            '',
+            '      // Step D: call validate_display_price() directly             ',
             '      var validated = false;',
             '      if (window.ko) {',
             '        var node = input;',
             '        while (node && !validated) {',
             '          try {',
-            '            var ctx = window.ko.contextFor(node);',
-            '            if (ctx) {',
+            '            var ctx2 = window.ko.contextFor(node);',
+            '            if (ctx2) {',
             '              var targets = [',
-            '                { vm: ctx.$data,   label: "$data"   },',
-            '                { vm: ctx.$parent, label: "$parent" },',
-            '                { vm: ctx.$root,   label: "$root"   }',
+            '                { vm: ctx2.$data,   label: "$data"   },',
+            '                { vm: ctx2.$parent, label: "$parent" },',
+            '                { vm: ctx2.$root,   label: "$root"   }',
             '              ];',
             '              for (var i = 0; i < targets.length; i++) {',
-            '                var vm = targets[i].vm;',
-            '                if (!vm) continue;',
-            // KEY FIX: observable is userPrice (camelCase), not user_price
-            '                if (typeof vm.userPrice === "function") {',         // ← FIX
-            '                  vm.userPrice(price);',                            // ← FIX
-            '                  result.userPriceWritten = true;',
-            '                  result.detail += "userPrice(" + price + ") written on " + targets[i].label + "; ";',
-            '                }',
-            '                if (typeof vm.validate_display_price === "function") {',
-            '                  vm.validate_display_price();',
+            '                var t = targets[i].vm;',
+            '                if (!t) continue;',
+            '                if (typeof t.validate_display_price === "function") {',
+            '                  t.validate_display_price();',
             '                  validated = true;',
             '                  result.ok = true;',
-            '                  result.method = "ko.contextFor depth=" + i;',
+            '                  result.method = "contextFor depth=" + i;',
             '                  var c = document.querySelector("#downloadButtons_download");',
             '                  result.detail += "validate_display_price() called; container=" + (c ? c.style.display : "GONE") + "; ";',
             '                  break;',
@@ -142,42 +176,14 @@
             '          if (validated) break;',
             '          node = node.parentElement;',
             '        }',
-            '        if (!validated) {',
-            '          var allBound = document.querySelectorAll("[data-bind]");',
-            '          for (var j = 0; j < allBound.length; j++) {',
-            '            try {',
-            '              var d = window.ko.dataFor(allBound[j]);',
-            '              if (!d) continue;',
-            '              if (typeof d.userPrice === "function") {',             // ← FIX
-            '                d.userPrice(price);',                               // ← FIX
-            '                result.userPriceWritten = true;',
-            '                result.detail += "userPrice written (broad j=" + j + "); ";',
-            '              }',
-            '              if (typeof d.validate_display_price === "function") {',
-            '                d.validate_display_price();',
-            '                validated = true;',
-            '                result.ok = true;',
-            '                result.method = "ko.dataFor broad j=" + j;',
-            '                var c2 = document.querySelector("#downloadButtons_download");',
-            '                result.detail += "validate_display_price() called; container=" + (c2 ? c2.style.display : "GONE") + "; ";',
-            '                break;',
-            '              }',
-            '            } catch(ex) {}',
-            '          }',
-            '        }',
-            '      } else {',
-            '        result.detail = "window.ko not found";',
             '      }',
             '      if (!validated) {',
-            '        input.dispatchEvent(new Event("input",  { bubbles: true }));',
-            '        input.dispatchEvent(new Event("change", { bubbles: true }));',
-            '        result.method = "event fallback";',
-            '        result.detail += "event fallback used; ";',
+            '        result.method = "InputEvent only (no validate_display_price found)";',
             '      }',
             '    } catch(err) { result.error = err.toString(); }',
             '    window.dispatchEvent(new CustomEvent("bc-cart-price-result", { detail: result }));',
             '  });',
-            '  console.log("[BC-Cart page-context v5.6] helper ready.");',
+            '  console.log("[BC-Cart page-context v5.7] helper ready.");',
             '})();'
         ].join('\n');
         document.head.appendChild(script);
@@ -305,7 +311,7 @@
         var result = await setPriceViaPageContext(price);
         log('Step 7 complete: ' + JSON.stringify(result));
 
-        // Give KO time to re-render after the observable update
+        // Give KO time to re-render
         await wait(600);
 
         log('Step 8: waiting for checkout container…');
