@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      7.23
+// @version      7.24
 // @description  Queues every digital release on a Bandcamp /music page and POSTs
 //               each directly to the Bandcamp cart API — no modal interaction
 //               except for NYP releases, where the modal is opened briefly to
@@ -9,8 +9,10 @@
 //               NYP detection: freeDownloadPage != null in data-tralbum.
 //               Currency symbol is read from the DOM price text. Handles both
 //               leading-symbol ("£9.99") and trailing-symbol ("84 kr") formats.
-//               On individual album/track pages a standalone button is shown so
-//               the script can be triggered without going via /music first.
+//               On individual album/track pages a button fetches the /music page
+//               in the background, finds the current release in the grid, and
+//               queues this release plus all following ones — so you can start
+//               from any point in the discography.
 //               Already-owned releases are detected and skipped.
 // @author       You
 // @match        *://*.bandcamp.com/music
@@ -36,7 +38,7 @@
     const path = location.pathname.replace(/\/$/, '');
     const isAlbumOrTrack = /^\/(album|track)\//.test(path);
 
-    function log(msg) { console.log('[BC-Cart v7.23] ' + msg); }
+    function log(msg) { console.log('[BC-Cart v7.24] ' + msg); }
     function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
 
     function waitForElement(selector, timeoutMs) {
@@ -83,6 +85,15 @@
         return btn;
     }
 
+    function normaliseUrl(href) {
+        try {
+            var u = new URL(href, location.origin);
+            u.search = '';
+            u.hash   = '';
+            return u.href.replace(/\/$/, '');
+        } catch (_) { return href; }
+    }
+
     function randomId() {
         return Math.random().toString(36).substring(2, 10) +
                Math.random().toString(36).substring(2, 10);
@@ -109,7 +120,7 @@
 
     // Read the formatted price symbol from the Digital buy item in the DOM.
     // Handles both leading-symbol ("£9.99", "€0.50") and trailing-symbol
-    // ("84 kr", "99 kr") formats used by Nordic currencies.
+    // ("84 kr", "99 NOK") formats used by Nordic currencies.
     function readDomPriceSymbol(digitalItem) {
         var candidates = [
             digitalItem.querySelector('.buyItemExtra .buyItemNyp'),
@@ -134,7 +145,7 @@
                 }
             }
 
-            // Trailing symbol: "84 kr", "99 NOK" — digit(s), whitespace, then letters
+            // Trailing symbol: "84 kr", "99 NOK"
             var t2 = text.match(/\d[\d.,\s]*\s+([A-Za-z]+)\b/);
             if (t2) {
                 var sym2 = t2[1].trim();
@@ -215,7 +226,8 @@
             if (symMatch) displayCurrency = symMatch[1].trim();
             var numeric = raw.replace(/[^\d.]/g, '');
             minPrice = parseFloat(numeric) || 0;
-            log('readModalMinPrice: resolved minPrice=' + minPrice + ' displayCurrency="' + displayCurrency + '"');
+            log('readModalMinPrice: resolved minPrice=' + minPrice +
+                ' displayCurrency="' + displayCurrency + '"');
         } catch (e) {
             log('readModalMinPrice: ko.dataFor failed: ' + e);
         }
@@ -260,10 +272,15 @@
                 },
                 data: body,
                 onload: function (resp) {
-                    log('Cart API response ' + resp.status + ': ' + resp.responseText.substring(0, 500));
+                    log('Cart API response ' + resp.status + ': ' +
+                        resp.responseText.substring(0, 500));
                     var parsed = null;
                     try { parsed = JSON.parse(resp.responseText); } catch (_) {}
-                    resolve({ ok: resp.status >= 200 && resp.status < 300, status: resp.status, parsed: parsed });
+                    resolve({
+                        ok:     resp.status >= 200 && resp.status < 300,
+                        status: resp.status,
+                        parsed: parsed,
+                    });
                 },
                 onerror: function (err) {
                     log('Cart API network error: ' + JSON.stringify(err));
@@ -296,7 +313,7 @@
         return { ok: true, parsed: result.parsed, libraryMin: tb.minPrice };
     }
 
-    // ── Core processing logic (shared by queue mode and single-release mode) ────
+    // ── Core processing logic (shared by queue mode and from-here mode) ──────────
 
     async function processPage(queue, advance) {
 
@@ -344,7 +361,7 @@
             if (advance) setTimeout(advance, SKIP_DELAY);
             return;
         }
-        var remaining = queue ? ' (' + queue.length + ' left)' : '';
+        var remaining = (queue && queue.length) ? ' (' + queue.length + ' left)' : '';
         log('Step 3: title="' + tb.title + '" type=' + tb.itemType +
             ' id=' + tb.itemId + ' needsModal=' + tb.needsModal +
             ' minPrice=' + tb.minPrice + ' currency=' + tb.currency);
@@ -355,7 +372,8 @@
             log('Step 4: NYP release — reading library minimum from modal…');
             var modalResult = await readModalMinPrice(digitalItem);
             if (!modalResult || modalResult.minPrice === 0) {
-                showBanner('⚠️ Could not read price for "' + tb.title + '" — skipping.', '#e67e22');
+                showBanner('⚠️ Could not read price for "' + tb.title +
+                           '" — skipping.', '#e67e22');
                 if (advance) setTimeout(advance, SKIP_DELAY);
                 return;
             }
@@ -391,19 +409,19 @@
         waitForElement('#music-grid').then(function (grid) {
             var btn = makeButton('🛒 Add All Digital Releases to Cart');
             grid.parentNode.insertBefore(btn, grid);
-            GM_registerMenuCommand('🛒 Add All Digital Releases to Cart', function () { btn.click(); });
+            GM_registerMenuCommand('🛒 Add All Digital Releases to Cart',
+                function () { btn.click(); });
 
             btn.addEventListener('click', function () {
-                var anchors = Array.from(document.querySelectorAll('#music-grid li[data-item-id] a[href]'));
-                if (!anchors.length) { showBanner('⚠️ No releases found.', '#c0392b'); return; }
+                var anchors = Array.from(
+                    document.querySelectorAll('#music-grid li[data-item-id] a[href]'));
+                if (!anchors.length) {
+                    showBanner('⚠️ No releases found.', '#c0392b'); return;
+                }
                 var seen = {}, urls = [];
                 anchors.forEach(function (a) {
-                    try {
-                        var u = new URL(a.href, location.origin);
-                        u.search = '';
-                        var url = u.href;
-                        if (!seen[url]) { seen[url] = true; urls.push(url); }
-                    } catch (_) {}
+                    var url = normaliseUrl(a.href);
+                    if (!seen[url]) { seen[url] = true; urls.push(url); }
                 });
                 GM_setValue(QUEUE_KEY, JSON.stringify(urls));
                 GM_setValue(ACTIVE_KEY, '1');
@@ -414,15 +432,19 @@
         return;
     }
 
-    // ── Phase 2a: queue mode (navigated here from /music) ───────────────────────
+    // ── Phase 2: album/track page ────────────────────────────────────────────────
 
-    if (isAlbumOrTrack && GM_getValue(ACTIVE_KEY, '') === '1') {
+    if (!isAlbumOrTrack) return;
+
+    // ── Phase 2a: already in queue mode ─────────────────────────────────────────
+
+    if (GM_getValue(ACTIVE_KEY, '') === '1') {
         var queue;
         try { queue = JSON.parse(GM_getValue(QUEUE_KEY, '[]')); } catch (_) { queue = []; }
-        if (queue.length && queue[0] === location.href) queue.shift();
+        if (queue.length && queue[0] === normaliseUrl(location.href)) queue.shift();
         GM_setValue(QUEUE_KEY, JSON.stringify(queue));
 
-        function advance() {
+        function advanceQueue() {
             if (!queue.length) {
                 GM_deleteValue(QUEUE_KEY);
                 GM_deleteValue(ACTIVE_KEY);
@@ -433,33 +455,124 @@
             setTimeout(function () { location.href = queue[0]; }, 500);
         }
 
-        processPage(queue, advance);
+        processPage(queue, advanceQueue);
         return;
     }
 
-    // ── Phase 2b: single-release mode (navigated directly to an album/track) ────
+    // ── Phase 2b: not in queue mode — inject "Add From Here" button ─────────────
+    //
+    // On click: fetch /music in the background, parse the release grid, find the
+    // current page in the list, then queue this release plus all following ones.
+    // The current page is processed in-place; navigation handles the rest.
 
-    if (isAlbumOrTrack) {
-        waitForElement('li.buyItem').then(function () {
-            // Inject a button into the purchase section so the user can trigger
-            // addition of just this release without going via /music first.
-            var anchor = document.querySelector('.tralbumData') ||
-                         document.querySelector('#pgBd') ||
-                         document.querySelector('body');
-            var btn = makeButton('🛒 Add This Release to Cart');
-            btn.style.margin = '12px 0';
-            if (anchor) anchor.insertBefore(btn, anchor.firstChild);
+    waitForElement('li.buyItem').then(function () {
+        var btn = makeButton('🛒 Add This + All Following Releases to Cart');
+        btn.style.margin = '12px 0';
 
-            GM_registerMenuCommand('🛒 Add This Release to Cart', function () { btn.click(); });
+        // Insert above the purchase section if possible, else prepend to body.
+        var anchor = document.querySelector('.tralbumData') ||
+                     document.querySelector('#pgBd') ||
+                     document.body;
+        anchor.insertBefore(btn, anchor.firstChild);
 
-            btn.addEventListener('click', function () {
-                btn.disabled = true;
-                btn.style.opacity = '0.5';
-                processPage(null, null);
+        GM_registerMenuCommand('🛒 Add This + All Following Releases to Cart',
+            function () { btn.click(); });
+
+        btn.addEventListener('click', function () {
+            btn.disabled    = true;
+            btn.style.opacity = '0.6';
+            btn.textContent = '⏳ Fetching discography…';
+
+            var musicUrl = location.origin + '/music';
+            log('Phase 2b: fetching ' + musicUrl);
+
+            GM_xmlhttpRequest({
+                method: 'GET',
+                url:    musicUrl,
+                onload: function (resp) {
+                    if (resp.status < 200 || resp.status >= 300) {
+                        showBanner('⚠️ Could not fetch /music (HTTP ' +
+                                   resp.status + ').', '#c0392b');
+                        btn.disabled   = false;
+                        btn.style.opacity = '1';
+                        btn.textContent = '🛒 Add This + All Following Releases to Cart';
+                        return;
+                    }
+
+                    // Parse the /music HTML to extract the grid URLs.
+                    var parser = new DOMParser();
+                    var doc    = parser.parseFromString(resp.responseText, 'text/html');
+                    var anchors = Array.from(
+                        doc.querySelectorAll('#music-grid li[data-item-id] a[href]'));
+
+                    if (!anchors.length) {
+                        showBanner('⚠️ No releases found in discography.', '#c0392b');
+                        btn.disabled   = false;
+                        btn.style.opacity = '1';
+                        btn.textContent = '🛒 Add This + All Following Releases to Cart';
+                        return;
+                    }
+
+                    var seen = {}, allUrls = [];
+                    anchors.forEach(function (a) {
+                        // Resolve relative hrefs against the artist origin.
+                        var url = normaliseUrl(new URL(a.getAttribute('href'),
+                                                       location.origin).href);
+                        if (!seen[url]) { seen[url] = true; allUrls.push(url); }
+                    });
+
+                    var currentUrl = normaliseUrl(location.href);
+                    var idx = allUrls.indexOf(currentUrl);
+                    log('Phase 2b: currentUrl=' + currentUrl +
+                        ' idx=' + idx + ' total=' + allUrls.length);
+
+                    // If the current page is not in the grid (e.g. a hidden release),
+                    // start from the beginning of the discography.
+                    if (idx < 0) {
+                        log('Phase 2b: current URL not found in grid — starting from top');
+                        idx = 0;
+                    }
+
+                    // Slice from current index onward. The current page is processed
+                    // in-place by processPage(); the rest form the navigation queue.
+                    var fromHere   = allUrls.slice(idx);       // includes current
+                    var queueRest  = allUrls.slice(idx + 1);   // everything after current
+
+                    GM_setValue(QUEUE_KEY, JSON.stringify(queueRest));
+                    GM_setValue(ACTIVE_KEY, '1');
+
+                    log('Phase 2b: queued ' + queueRest.length +
+                        ' release(s) after current');
+                    showBanner('▶ Processing this release + ' +
+                               queueRest.length + ' following…');
+
+                    function advanceFromHere() {
+                        var q;
+                        try { q = JSON.parse(GM_getValue(QUEUE_KEY, '[]')); }
+                        catch (_) { q = []; }
+                        if (!q.length) {
+                            GM_deleteValue(QUEUE_KEY);
+                            GM_deleteValue(ACTIVE_KEY);
+                            showBanner('✅ All releases processed!', '#27ae60');
+                            return;
+                        }
+                        showBanner('➡ Next release… (' + q.length + ' remaining)');
+                        setTimeout(function () { location.href = q[0]; }, 500);
+                    }
+
+                    processPage(queueRest, advanceFromHere);
+                },
+                onerror: function (err) {
+                    log('Phase 2b: fetch error: ' + JSON.stringify(err));
+                    showBanner('⚠️ Network error fetching discography.', '#c0392b');
+                    btn.disabled   = false;
+                    btn.style.opacity = '1';
+                    btn.textContent = '🛒 Add This + All Following Releases to Cart';
+                },
             });
-        }).catch(function () {
-            // No buyItem found — not a purchasable page, do nothing.
         });
-    }
+    }).catch(function () {
+        // No buyItem on this page — nothing to do.
+    });
 
 })();
