@@ -1,11 +1,11 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      7.5
+// @version      7.6
 // @description  Queues every digital release on a Bandcamp /music page and POSTs
 //               each directly to the Bandcamp cart API — no modal interaction.
-//               NYP releases are detected and updated to the library minimum
-//               automatically via the cart API's additional_contribution_total.
+//               NYP releases: opens the modal briefly to read the price
+//               placeholder, then closes it and submits via the API.
 // @author       You
 // @match        *://*.bandcamp.com/music
 // @match        *://*.bandcamp.com/album/*
@@ -28,7 +28,7 @@
 
     const path = location.pathname.replace(/\/$/, '');
 
-    function log(msg) { console.log('[BC-Cart v7.5] ' + msg); }
+    function log(msg) { console.log('[BC-Cart v7.6] ' + msg); }
     function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
 
     function waitForElement(selector, timeoutMs) {
@@ -94,9 +94,6 @@
             var mn  = parseFloat(current.minimum_price);
             if (!isNaN(mnz) && mnz > 0) minPrice = mnz;
             else if (!isNaN(mn) && mn > 0) minPrice = mn;
-            // If still 0 this is a NYP release. We submit 0 first, then the
-            // cart API tells us the library minimum via
-            // additional_contribution_total, and we update the item to that.
 
             log('getTralbumData: mnz=' + mnz + ' mn=' + mn + ' → minPrice=' + minPrice);
 
@@ -105,12 +102,70 @@
                 itemId:   itemId,
                 bandId:   bandId,
                 minPrice: minPrice,
+                isNYP:    minPrice === 0,
                 title:    current.title || '(unknown)'
             };
         } catch (e) {
             log('getTralbumData error: ' + e);
             return null;
         }
+    }
+
+    // For NYP releases, open the buy modal just long enough to read the
+    // placeholder on #userPrice, which is the per-release library minimum
+    // rendered server-side. Then dismiss the modal with Escape.
+    async function readModalMinPrice(digitalItem) {
+        var compoundH4 = digitalItem.querySelector('h4.compound-button, h4.ft.compound-button');
+        var buyBtn     = compoundH4 ? compoundH4.querySelector('button') : null;
+        if (!buyBtn) {
+            log('readModalMinPrice: no buy button found');
+            return 0;
+        }
+
+        log('readModalMinPrice: clicking buy button to open modal…');
+        buyBtn.click();
+
+        try {
+            await waitForElement('#userPrice', 8000);
+        } catch (_) {
+            log('readModalMinPrice: #userPrice did not appear');
+            return 0;
+        }
+
+        // Brief pause for Bandcamp to finish rendering the input attributes
+        await wait(300);
+
+        var input = document.querySelector('#userPrice');
+        if (!input) {
+            log('readModalMinPrice: #userPrice vanished');
+            return 0;
+        }
+
+        // Log everything so we can confirm the right attribute
+        log('readModalMinPrice: placeholder="' + input.placeholder +
+            '" min="' + input.min +
+            '" value="' + input.value +
+            '" data-min="' + input.getAttribute('data-min') + '"');
+
+        // The placeholder is the library minimum as displayed to the user
+        var fromPlaceholder = parseFloat(input.placeholder);
+        var fromMin         = parseFloat(input.min);
+        var fromDataMin     = parseFloat(input.getAttribute('data-min'));
+
+        var minPrice = 0;
+        if (!isNaN(fromDataMin) && fromDataMin > 0)     minPrice = fromDataMin;
+        else if (!isNaN(fromMin) && fromMin > 0)        minPrice = fromMin;
+        else if (!isNaN(fromPlaceholder) && fromPlaceholder > 0) minPrice = fromPlaceholder;
+
+        log('readModalMinPrice: resolved minPrice=' + minPrice);
+
+        // Dismiss the modal cleanly with Escape
+        document.dispatchEvent(new KeyboardEvent('keydown', {
+            key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true
+        }));
+        await wait(300);
+
+        return minPrice;
     }
 
     // Low-level POST to /cart/cb.
@@ -146,17 +201,13 @@
         });
     }
 
-    // Add one item to the cart, then — if it is NYP — update it to the
-    // library minimum that the cart API reports back.
     async function addToCart(tb) {
-        var localId = randomId();
-        var reqId   = randomId();
+        var localId  = randomId();
         var typeCode = itemTypeCode(tb.itemType);
 
-        // Step 1: add at the stated minimum (0.00 for NYP).
         var addResult = await cartRequest([
             'req=add',
-            'req_id='    + encodeURIComponent(reqId),
+            'req_id='    + encodeURIComponent(randomId()),
             'sync_num=1',
             'local_id='  + encodeURIComponent(localId),
             'item_type=' + encodeURIComponent(typeCode),
@@ -171,37 +222,12 @@
             return { ok: false, parsed: addResult.parsed };
         }
 
-        var p = addResult.parsed;
-
-        // Step 2: if Bandcamp signals a library-minimum shortfall, update the
-        // item immediately to additional_contribution_total. Because we process
-        // one item at a time, this value equals the per-release library minimum.
-        if (p.has_additional_contribution && p.additional_contribution_total > 0) {
-            var libraryMin = p.additional_contribution_total;
-            log('NYP library minimum detected: ' + libraryMin + ' ' + p.currency + ' — updating item.');
-
-            var updateResult = await cartRequest([
-                'req=update',
-                'req_id='    + encodeURIComponent(randomId()),
-                'sync_num='  + encodeURIComponent((p.sync_num || 1) + 1),
-                'local_id='  + encodeURIComponent(localId),
-                'item_type=' + encodeURIComponent(typeCode),
-                'item_id='   + encodeURIComponent(tb.itemId),
-                'unit_price='+ encodeURIComponent(libraryMin.toFixed(2)),
-                'quantity=1',
-                tb.bandId ? 'band_id=' + encodeURIComponent(tb.bandId) : '',
-            ]);
-
-            if (!updateResult.ok || !updateResult.parsed || updateResult.parsed.req !== 'update') {
-                log('addToCart: update step failed');
-                return { ok: false, parsed: updateResult.parsed };
-            }
-
-            log('addToCart: updated to library minimum ' + libraryMin + ' ' + p.currency);
-            return { ok: true, parsed: updateResult.parsed, libraryMin: libraryMin, currency: p.currency };
-        }
-
-        return { ok: true, parsed: p, libraryMin: tb.minPrice, currency: p.currency };
+        return {
+            ok:         true,
+            parsed:     addResult.parsed,
+            libraryMin: tb.minPrice,
+            currency:   addResult.parsed.currency
+        };
     }
 
     // ── Phase 1: /music page ─────────────────────────────────────────────────────
@@ -282,23 +308,35 @@
             showBanner('⚠️ Could not read release data — skipping.', '#e67e22');
             advance(); return;
         }
-        log('Step 3: title="' + tb.title + '" type=' + tb.itemType + '(' + itemTypeCode(tb.itemType) + ') id=' + tb.itemId + ' bandId=' + tb.bandId + ' price=' + tb.minPrice);
+        log('Step 3: title="' + tb.title + '" type=' + tb.itemType +
+            ' id=' + tb.itemId + ' isNYP=' + tb.isNYP + ' minPrice=' + tb.minPrice);
 
+        // Step 4: for NYP releases, open the modal to read the library minimum
+        // from the price input placeholder, then close it before any API call.
+        if (tb.isNYP) {
+            log('Step 4: NYP release — reading library minimum from modal…');
+            var modalMin = await readModalMinPrice(digitalItem);
+            log('Step 4: modal minimum = ' + modalMin);
+            tb.minPrice = modalMin;
+        }
+
+        log('Step 5: submitting to cart at ' + tb.minPrice.toFixed(2) + '…');
         showBanner('🛒 Adding "' + tb.title + '" to cart…');
 
         var result = await addToCart(tb);
 
         if (result.ok) {
-            var displayPrice = (result.libraryMin || tb.minPrice).toFixed(2);
+            var displayPrice = result.libraryMin.toFixed(2);
             var currency     = result.currency || '';
-            showBanner('✅ Added "' + tb.title + '" at ' + currency + ' ' + displayPrice + ' (' + queue.length + ' left)', '#27ae60');
+            showBanner('✅ Added "' + tb.title + '" at ' + currency + ' ' + displayPrice +
+                       ' (' + queue.length + ' left)', '#27ae60');
         } else {
             var errMsg = '';
             if (result.parsed && result.parsed.errors) {
                 try { errMsg = result.parsed.errors[0].reason; } catch (_) {}
             }
             if (!errMsg) errMsg = 'no detail available';
-            log('Step 4 FAILED: ' + errMsg);
+            log('Step 5 FAILED: ' + errMsg);
             showBanner('⚠️ Failed for "' + tb.title + '": ' + errMsg, '#e67e22');
         }
 
