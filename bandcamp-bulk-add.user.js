@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      7.30
+// @version      7.31
 // @description  Queues every digital release on a Bandcamp /music page and POSTs
 //               each directly to the Bandcamp cart API — no modal interaction
 //               except for NYP releases, where the modal is opened briefly to
@@ -25,7 +25,9 @@
 //               <ol#music-grid>, which contains the full catalogue regardless of
 //               size. Falls back to <li> href scraping for small catalogues.
 //               Both buttons display exact release counts before being clicked.
-//               Already-owned releases are detected and skipped.
+//               The banner shows "X of Y" progress during a run.
+//               The delay between releases is adjustable via the Tampermonkey
+//               menu (persisted with GM_setValue).
 // @author       You
 // @match        *://*.bandcamp.com/music
 // @match        *://*.bandcamp.com/album/*
@@ -42,18 +44,58 @@
 (function () {
     'use strict';
 
+    // ── Constants ────────────────────────────────────────────────────────────────
+
     const QUEUE_KEY     = 'bc_cart_queue';
     const ACTIVE_KEY    = 'bc_cart_active';
-    const ADVANCE_DELAY = 1500;
-    const SKIP_DELAY    = 1500;
+    const TOTAL_KEY     = 'bc_cart_total';   // original queue size, for X of Y display
+    const DELAY_KEY     = 'bc_cart_delay';   // per-session delay override (ms)
+    const DELAY_DEFAULT = 1500;              // fallback when no override is set
 
     const path = location.pathname.replace(/\/$/, '');
     const isAlbumOrTrack = /^\/(album|track)\//.test(path);
 
     var aborted = false;
 
-    function log(msg) { console.log('[BC-Cart v7.30] ' + msg); }
+    // ── Delay helpers ────────────────────────────────────────────────────────────
+
+    function getDelay() {
+        var v = parseInt(GM_getValue(DELAY_KEY, DELAY_DEFAULT), 10);
+        return (!isNaN(v) && v >= 200) ? v : DELAY_DEFAULT;
+    }
+
+    // ── Logging ──────────────────────────────────────────────────────────────────
+
+    function log(msg) { console.log('[BC-Cart v7.31] ' + msg); }
     function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
+
+    // ── Delay menu command ───────────────────────────────────────────────────────
+
+    (function registerDelayMenu() {
+        var current = parseInt(GM_getValue(DELAY_KEY, DELAY_DEFAULT), 10);
+        if (isNaN(current) || current < 200) current = DELAY_DEFAULT;
+        GM_registerMenuCommand(
+            '⏱ Delay between releases: ' + current + ' ms (click to change)',
+            function () {
+                var cur = parseInt(GM_getValue(DELAY_KEY, DELAY_DEFAULT), 10);
+                if (isNaN(cur) || cur < 200) cur = DELAY_DEFAULT;
+                var input = prompt(
+                    'Delay between releases in milliseconds.\n' +
+                    'Minimum 200 ms. Default is ' + DELAY_DEFAULT + ' ms.\n' +
+                    'Current: ' + cur + ' ms',
+                    String(cur)
+                );
+                if (input === null) return;
+                var val = parseInt(input.trim(), 10);
+                if (isNaN(val) || val < 200) val = DELAY_DEFAULT;
+                GM_setValue(DELAY_KEY, val);
+                log('Delay set to: ' + val + ' ms');
+                alert('Delay set to ' + val + ' ms.\nReload the page for the new label to appear in the menu.');
+            }
+        );
+    })();
+
+    // ── waitForElement ───────────────────────────────────────────────────────────
 
     function waitForElement(selector, timeoutMs) {
         timeoutMs = timeoutMs || 12000;
@@ -134,6 +176,7 @@
         aborted = true;
         GM_deleteValue(QUEUE_KEY);
         GM_deleteValue(ACTIVE_KEY);
+        GM_deleteValue(TOTAL_KEY);
         hideAbortButton();
         showBanner('⛔ Aborted — queue cleared.', '#c0392b');
         log('Queue aborted by user.');
@@ -511,14 +554,16 @@
     }
 
     // ── Core page processor ──────────────────────────────────────────────────────
+    //
+    // progress (optional): { idx: <1-based position>, total: <original queue size> }
 
-    async function processPage(queue, advance) {
+    async function processPage(queue, advance, progress) {
 
         log('Step 1: waiting for script[data-tralbum]…');
         try { await waitForElement('script[data-tralbum]'); }
         catch (_) {
             showBanner('⚠️ No tralbum data — skipping.', '#e67e22');
-            if (advance) setTimeout(advance, SKIP_DELAY);
+            if (advance) setTimeout(advance, getDelay());
             return;
         }
         await wait(300);
@@ -532,7 +577,7 @@
         });
         if (!digitalItem) {
             showBanner('ℹ️ No Digital option — skipping.', '#8e44ad');
-            if (advance) setTimeout(advance, SKIP_DELAY);
+            if (advance) setTimeout(advance, getDelay());
             return;
         }
 
@@ -544,7 +589,7 @@
                              document.querySelector('#name-section h2');
             var ownedName = ownedTitle ? ownedTitle.textContent.trim() : '(unknown)';
             showBanner('❤️ Already owned: "' + ownedName + '" — skipping.', '#27ae60');
-            if (advance) setTimeout(advance, SKIP_DELAY);
+            if (advance) setTimeout(advance, getDelay());
             return;
         }
 
@@ -555,10 +600,9 @@
         if (!tb || !tb.itemId || !tb.itemType) {
             log('Step 3: missing itemId or itemType');
             showBanner('⚠️ Could not read release data — skipping.', '#e67e22');
-            if (advance) setTimeout(advance, SKIP_DELAY);
+            if (advance) setTimeout(advance, getDelay());
             return;
         }
-        var remaining = (queue && queue.length) ? ' (' + queue.length + ' left)' : '';
         log('Step 3: title="' + tb.title + '" type=' + tb.itemType +
             ' id=' + tb.itemId + ' needsModal=' + tb.needsModal +
             ' minPrice=' + tb.minPrice + ' currency=' + tb.currency);
@@ -571,7 +615,7 @@
             if (!modalResult || modalResult.minPrice === 0) {
                 showBanner('⚠️ Could not read price for "' + tb.title +
                            '" — skipping.', '#e67e22');
-                if (advance) setTimeout(advance, SKIP_DELAY);
+                if (advance) setTimeout(advance, getDelay());
                 return;
             }
             tb.minPrice     = modalResult.minPrice;
@@ -581,8 +625,12 @@
 
         if (aborted) { hideAbortButton(); return; }
 
+        var progressStr = (progress && progress.total > 1)
+            ? ' [' + progress.idx + '/' + progress.total + ']'
+            : '';
+
         log('Step 5: submitting to cart at ' + tb.minPrice.toFixed(2) + '…');
-        showBanner('🛒 Adding "' + tb.title + '" to cart…');
+        showBanner('🛒 Adding' + progressStr + ': "' + tb.title + '"…');
 
         var result = await addToCart(tb);
 
@@ -591,8 +639,8 @@
                 displayCurrency = symbolFromIso(result.cartCurrency);
                 log('Step 5: display currency from cart response: "' + displayCurrency + '"');
             }
-            showBanner('✅ Added "' + tb.title + '" at ' + displayCurrency +
-                       tb.minPrice.toFixed(2) + remaining, '#27ae60');
+            showBanner('✅ Added' + progressStr + ': "' + tb.title + '" at ' +
+                       displayCurrency + tb.minPrice.toFixed(2), '#27ae60');
         } else {
             var errMsg = '';
             if (result.parsed && result.parsed.errors) {
@@ -600,18 +648,16 @@
             }
             if (!errMsg) errMsg = 'no detail available';
             log('Step 5 FAILED: ' + errMsg);
-            showBanner('⚠️ Failed for "' + tb.title + '": ' + errMsg, '#e67e22');
+            showBanner('⚠️ Failed' + progressStr + ' for "' + tb.title +
+                       '": ' + errMsg, '#e67e22');
         }
 
         if (aborted) { hideAbortButton(); return; }
 
-        if (advance) setTimeout(advance, ADVANCE_DELAY);
+        if (advance) setTimeout(advance, getDelay());
     }
 
     // ── Phase 1: /music page ─────────────────────────────────────────────────────
-    //
-    // The full catalogue is in data-client-items on the <ol>; use the same
-    // parsing logic as fetchGridUrls so the button count is consistent.
 
     if (path === '/music') {
         waitForElement('#music-grid').then(function (grid) {
@@ -654,8 +700,9 @@
                 if (!urls2.length) {
                     showBanner('⚠️ No releases found.', '#c0392b'); return;
                 }
-                GM_setValue(QUEUE_KEY, JSON.stringify(urls2));
+                GM_setValue(QUEUE_KEY,  JSON.stringify(urls2));
                 GM_setValue(ACTIVE_KEY, '1');
+                GM_setValue(TOTAL_KEY,  urls2.length);
                 showBanner('▶ Queued ' + urls2.length + ' release(s). Starting…');
                 setTimeout(function () { location.href = urls2[0]; }, 800);
             });
@@ -677,11 +724,15 @@
 
         showAbortButton();
 
+        var queueTotal = parseInt(GM_getValue(TOTAL_KEY, 0), 10) || queue.length + 1;
+        var queueIdx   = queueTotal - queue.length; // 1-based position of the current page
+
         function advanceQueue() {
             if (aborted) { hideAbortButton(); return; }
             if (!queue.length) {
                 GM_deleteValue(QUEUE_KEY);
                 GM_deleteValue(ACTIVE_KEY);
+                GM_deleteValue(TOTAL_KEY);
                 hideAbortButton();
                 showBanner('✅ All releases processed!', '#27ae60');
                 return;
@@ -693,7 +744,7 @@
             }, 500);
         }
 
-        processPage(queue, advanceQueue);
+        processPage(queue, advanceQueue, { idx: queueIdx, total: queueTotal });
         return;
     }
 
@@ -768,10 +819,12 @@
                     ' idx=' + idx + ' total=' + allUrls.length);
                 if (idx < 0) { idx = 0; }
 
-                var queueRest = allUrls.slice(idx + 1);
+                var queueRest      = allUrls.slice(idx + 1);
+                var fromHereTotal  = queueRest.length + 1; // +1 for the current page
 
-                GM_setValue(QUEUE_KEY, JSON.stringify(queueRest));
+                GM_setValue(QUEUE_KEY,  JSON.stringify(queueRest));
                 GM_setValue(ACTIVE_KEY, '1');
+                GM_setValue(TOTAL_KEY,  fromHereTotal);
 
                 log('Phase 2b: queued ' + queueRest.length + ' after current');
                 showBanner('▶ Processing this release + ' +
@@ -787,6 +840,7 @@
                     if (!q.length) {
                         GM_deleteValue(QUEUE_KEY);
                         GM_deleteValue(ACTIVE_KEY);
+                        GM_deleteValue(TOTAL_KEY);
                         hideAbortButton();
                         showBanner('✅ All releases processed!', '#27ae60');
                         return;
@@ -798,7 +852,8 @@
                     }, 500);
                 }
 
-                processPage(queueRest, advanceFromHere);
+                // idx=1 because we are currently processing the first release
+                processPage(queueRest, advanceFromHere, { idx: 1, total: fromHereTotal });
             }
 
             if (cachedUrls !== null) {
