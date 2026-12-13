@@ -1,15 +1,13 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      7.12
+// @version      7.15
 // @description  Queues every digital release on a Bandcamp /music page and POSTs
 //               each directly to the Bandcamp cart API — no modal interaction
 //               except for NYP releases, where the modal is opened briefly to
 //               read absoluteMinCurrency from the Knockout viewmodel.
 //               NYP detection: freeDownloadPage != null in data-tralbum.
-//               Currency is read from data-tralbum, not from the cart API
-//               response (which always returns the session currency, not the
-//               item currency).
+//               Currency is read from cart_data.items in the API response.
 // @author       You
 // @match        *://*.bandcamp.com/music
 // @match        *://*.bandcamp.com/album/*
@@ -28,11 +26,12 @@
 
     const QUEUE_KEY     = 'bc_cart_queue';
     const ACTIVE_KEY    = 'bc_cart_active';
-    const ADVANCE_DELAY = 3000;
+    const ADVANCE_DELAY = 1500;   // delay after a processed release
+    const SKIP_DELAY    = 1500;   // delay after a skipped release (long enough to read banner)
 
     const path = location.pathname.replace(/\/$/, '');
 
-    function log(msg) { console.log('[BC-Cart v7.12] ' + msg); }
+    function log(msg) { console.log('[BC-Cart v7.15] ' + msg); }
     function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
 
     function waitForElement(selector, timeoutMs) {
@@ -84,8 +83,8 @@
 
     // Map ISO 4217 codes to display symbols for the success banner.
     var ISO_SYMBOLS = {
-        USD: '$', EUR: '€', GBP: '£', CAD: 'CA$', AUD: 'A$',
-        JPY: '¥', CHF: 'CHF ', SEK: 'kr ', NOK: 'kr ', DKK: 'kr '
+        USD: '$',    EUR: '€',    GBP: '£',  CAD: 'CA$', AUD: 'A$',
+        JPY: '¥',   CHF: 'CHF ', SEK: 'kr ', NOK: 'kr ', DKK: 'kr '
     };
 
     function currencyDisplay(isoCode) {
@@ -115,8 +114,9 @@
                 else if (!isNaN(mn) && mn > 0) minPrice = mn;
             }
 
-            // Read the item's own currency from data-tralbum. The cart API
-            // always returns the session currency (USD), not the item currency.
+            // tb.currency and current.price_currency are not always present;
+            // currency is resolved from cart_data.items in the API response
+            // as a fallback in addToCart().
             var currency = tb.currency || current.price_currency || '';
 
             log('getTralbumData: freeDownloadPage=' + (tb.freeDownloadPage ? 'SET' : 'null') +
@@ -158,7 +158,7 @@
             if (input) break;
         }
         if (!input) { log('readModalMinPrice: #userPrice never appeared'); return null; }
-        await wait(400); // allow Knockout to finish binding
+        await wait(200); // allow Knockout to finish binding
 
         var minPrice = 0;
         var displayCurrency = '';
@@ -199,7 +199,7 @@
                 document.querySelector('.lightbox-bg');
             if (backdrop) backdrop.click();
         }
-        await wait(300);
+        await wait(150);
 
         return { minPrice: minPrice, displayCurrency: displayCurrency };
     }
@@ -258,11 +258,31 @@
             return { ok: false, parsed: addResult.parsed };
         }
 
+        // Read currency from the item entry in cart_data.items — the top-level
+        // cart_data.currency is the session currency (always USD), but each
+        // item carries its own currency field which is correct.
+        var currency = tb.currency || '';
+        if (!currency) {
+            try {
+                var items = addResult.parsed.cart_data.items;
+                for (var i = 0; i < items.length; i++) {
+                    if (String(items[i].item_id) === String(tb.itemId)) {
+                        currency = items[i].currency || '';
+                        break;
+                    }
+                }
+                if (!currency && items.length) {
+                    currency = items[items.length - 1].currency || '';
+                }
+            } catch (_) {}
+        }
+        log('addToCart: currency resolved to "' + currency + '"');
+
         return {
             ok:         true,
             parsed:     addResult.parsed,
             libraryMin: tb.minPrice,
-            currency:   tb.currency,   // from data-tralbum, not the API response
+            currency:   currency,
         };
     }
 
@@ -318,15 +338,15 @@
             return;
         }
         showBanner('➡ Next release… (' + queue.length + ' remaining)');
-        setTimeout(function () { location.href = queue[0]; }, 700);
+        setTimeout(function () { location.href = queue[0]; }, 500);
     }
 
     async function processPage() {
 
         log('Step 1: waiting for script[data-tralbum]…');
         try { await waitForElement('script[data-tralbum]'); }
-        catch (_) { showBanner('⚠️ No tralbum data — skipping.', '#e67e22'); advance(); return; }
-        await wait(600);
+        catch (_) { showBanner('⚠️ No tralbum data — skipping.', '#e67e22'); setTimeout(advance, SKIP_DELAY); return; }
+        await wait(300);
 
         log('Step 2: checking for Digital buy item…');
         var digitalItem = Array.from(document.querySelectorAll('li.buyItem')).find(function (li) {
@@ -334,15 +354,15 @@
             return t && /digital/i.test(t.textContent);
         });
         if (!digitalItem) {
-            showBanner('ℹ️ No Digital option — skipping.', '#8e44ad');
-            advance(); return;
+            showBanner('ℹ️ No Digital option — skipping. (' + queue.length + ' remaining)', '#8e44ad');
+            setTimeout(advance, SKIP_DELAY); return;
         }
 
         var tb = getTralbumData();
         if (!tb || !tb.itemId || !tb.itemType) {
             log('Step 3: missing itemId or itemType');
-            showBanner('⚠️ Could not read release data — skipping.', '#e67e22');
-            advance(); return;
+            showBanner('⚠️ Could not read release data — skipping. (' + queue.length + ' remaining)', '#e67e22');
+            setTimeout(advance, SKIP_DELAY); return;
         }
         log('Step 3: title="' + tb.title + '" type=' + tb.itemType +
             ' id=' + tb.itemId + ' needsModal=' + tb.needsModal +
@@ -355,8 +375,8 @@
             log('Step 4: NYP release — reading library minimum from modal…');
             var modalResult = await readModalMinPrice(digitalItem);
             if (!modalResult || modalResult.minPrice === 0) {
-                showBanner('⚠️ Could not read price for "' + tb.title + '" — skipping.', '#e67e22');
-                advance(); return;
+                showBanner('⚠️ Could not read price for "' + tb.title + '" — skipping. (' + queue.length + ' remaining)', '#e67e22');
+                setTimeout(advance, SKIP_DELAY); return;
             }
             tb.minPrice     = modalResult.minPrice;
             displayCurrency = modalResult.displayCurrency || displayCurrency;
@@ -369,6 +389,11 @@
         var result = await addToCart(tb);
 
         if (result.ok) {
+            // For non-NYP releases, displayCurrency was built from tb.currency
+            // which may be empty. Update it now from the resolved cart currency.
+            if (!tb.needsModal && result.currency) {
+                displayCurrency = currencyDisplay(result.currency);
+            }
             showBanner('✅ Added "' + tb.title + '" at ' + displayCurrency +
                        result.libraryMin.toFixed(2) + ' (' + queue.length + ' left)', '#27ae60');
         } else {
