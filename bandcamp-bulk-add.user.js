@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      7.0
+// @version      7.1
 // @description  Queues every digital release on a Bandcamp /music page and POSTs
 //               each directly to the Bandcamp cart API — no modal interaction.
 // @author       You
@@ -22,11 +22,11 @@
 
     const QUEUE_KEY     = 'bc_cart_queue';
     const ACTIVE_KEY    = 'bc_cart_active';
-    const ADVANCE_DELAY = 4000;   // shorter — no modal to wait for
+    const ADVANCE_DELAY = 3000;
 
     const path = location.pathname.replace(/\/$/, '');
 
-    function log(msg) { console.log('[BC-Cart v7.0] ' + msg); }
+    function log(msg) { console.log('[BC-Cart v7.1] ' + msg); }
     function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
 
     function waitForElement(selector, timeoutMs) {
@@ -62,27 +62,20 @@
         log(msg);
     }
 
-    // Read the crumb token Bandcamp embeds on every page for CSRF protection.
-    function getCrumb() {
-        // It lives in PageData.identities.fan.crumb or similar — let's try both
-        // the cookie and the inline JSON.
-        try {
-            var pd = document.querySelector('#pagedata');
-            if (pd) {
-                var data = JSON.parse(pd.getAttribute('data-blob'));
-                if (data && data.fan_tralbum_data && data.fan_tralbum_data.crumb)
-                    return data.fan_tralbum_data.crumb;
-            }
-        } catch (_) {}
-        // Fallback: look for crumb in any inline JSON blob
-        try {
-            var scripts = Array.from(document.querySelectorAll('script:not([src])'));
-            for (var i = 0; i < scripts.length; i++) {
-                var m = scripts[i].textContent.match(/"crumb"\s*:\s*"([^"]+)"/);
-                if (m) return m[1];
-            }
-        } catch (_) {}
-        return null;
+    // Generate a random ID string matching the format Bandcamp uses
+    function randomId() {
+        return Math.random().toString(36).substring(2, 10) +
+               Math.random().toString(36).substring(2, 10);
+    }
+
+    // Map full item type words to the single-letter codes Bandcamp's API expects
+    function itemTypeCode(itemType) {
+        if (!itemType) return 'a';
+        var t = itemType.toLowerCase();
+        if (t === 'album')   return 'a';
+        if (t === 'track')   return 't';
+        if (t === 'package') return 'p';
+        return 'a';
     }
 
     // Extract item data from data-tralbum.
@@ -92,54 +85,70 @@
             if (!el) return null;
             var tb = JSON.parse(el.getAttribute('data-tralbum'));
             if (!tb) return null;
-            var current = tb.current || {};
-            var itemType = tb.item_type; // 'album' or 'track'
+            var current  = tb.current || {};
+            var itemType = tb.item_type;
             var itemId   = current.id;
+            var bandId   = tb.band_id || null;
             var minPrice = 0;
             var mnz = parseFloat(current.minimum_price_nonzero);
             var mn  = parseFloat(current.minimum_price);
             if (!isNaN(mnz) && mnz > 0) minPrice = mnz;
             else if (!isNaN(mn) && mn > 0) minPrice = mn;
-            return { itemType: itemType, itemId: itemId, minPrice: minPrice, title: current.title || '(unknown)' };
+            return {
+                itemType: itemType,
+                itemId:   itemId,
+                bandId:   bandId,
+                minPrice: minPrice,
+                title:    current.title || '(unknown)'
+            };
         } catch (e) {
             log('getTralbumData error: ' + e);
             return null;
         }
     }
 
-    // POST to Bandcamp's cart API.
-    // Returns a Promise that resolves with { ok, status, responseText }.
-    function addToCart(itemType, itemId, unitPrice, crumb) {
+    // POST to Bandcamp's real internal cart endpoint /cart/cb.
+    // Endpoint and parameters reverse-engineered from Bandcamp's site JS.
+    // req=add, item_type uses single-letter codes: a=album, t=track, p=package.
+    // No crumb needed — session cookie authenticates the request.
+    function addToCart(tb) {
         return new Promise(function (resolve) {
-            // Build the form body
-            var body = [
-                'req=bcw-add',
-                'item_type=' + encodeURIComponent(itemType),
-                'item_id='   + encodeURIComponent(itemId),
+            var params = [
+                'req=add',
+                'req_id='    + encodeURIComponent(randomId()),
+                'sync_num=1',
+                'local_id='  + encodeURIComponent(randomId()),
+                'item_type=' + encodeURIComponent(itemTypeCode(tb.itemType)),
+                'item_id='   + encodeURIComponent(tb.itemId),
+                'unit_price='+ encodeURIComponent(tb.minPrice.toFixed(2)),
                 'quantity=1',
-                'unit_price=' + encodeURIComponent(unitPrice.toFixed(2)),
             ];
-            if (crumb) body.push('crumb=' + encodeURIComponent(crumb));
-            var bodyStr = body.join('&');
+            if (tb.bandId) params.push('band_id=' + encodeURIComponent(tb.bandId));
+            var body = params.join('&');
 
-            log('POST /cart/add: ' + bodyStr);
+            log('POST /cart/cb: ' + body);
 
             GM_xmlhttpRequest({
-                method:  'POST',
-                url:     location.origin + '/cart/add',
+                method: 'POST',
+                url:    location.origin + '/cart/cb',
                 headers: {
-                    'Content-Type': 'application/x-www-form-urlencoded',
-                    'X-Requested-With': 'XMLHttpRequest',
-                    'Referer': location.href,
+                    'Content-Type':      'application/x-www-form-urlencoded',
+                    'X-Requested-With':  'XMLHttpRequest',
+                    'Accept':            'application/json, text/javascript, */*; q=0.01',
+                    'Referer':           location.href,
                 },
-                data: bodyStr,
+                data: body,
                 onload: function (resp) {
-                    log('Cart API response ' + resp.status + ': ' + resp.responseText.substring(0, 200));
-                    resolve({ ok: resp.status >= 200 && resp.status < 300, status: resp.status, responseText: resp.responseText });
+                    log('Cart API response ' + resp.status + ': ' + resp.responseText.substring(0, 300));
+                    var ok = resp.status >= 200 && resp.status < 300;
+                    // Try to parse — Bandcamp returns quasi-JSON even on errors
+                    var parsed = null;
+                    try { parsed = JSON.parse(resp.responseText); } catch (_) {}
+                    resolve({ ok: ok, status: resp.status, parsed: parsed, raw: resp.responseText });
                 },
                 onerror: function (err) {
-                    log('Cart API error: ' + JSON.stringify(err));
-                    resolve({ ok: false, status: 0, responseText: '' });
+                    log('Cart API network error: ' + JSON.stringify(err));
+                    resolve({ ok: false, status: 0, parsed: null, raw: '' });
                 },
             });
         });
@@ -202,50 +211,49 @@
 
     async function processPage() {
 
-        // Wait for page JS to finish setting up
         log('Step 1: waiting for script[data-tralbum]…');
         try { await waitForElement('script[data-tralbum]'); }
         catch (_) { showBanner('⚠️ No tralbum data — skipping.', '#e67e22'); advance(); return; }
         await wait(600);
 
-        // Check this release has a Digital option
         log('Step 2: checking for Digital buy item…');
         var digitalItem = Array.from(document.querySelectorAll('li.buyItem')).find(function (li) {
             var t = li.querySelector('.buyItemPackageTitle');
             return t && /digital/i.test(t.textContent);
         });
-        if (!digitalItem) { showBanner('ℹ️ No Digital option — skipping.', '#8e44ad'); advance(); return; }
+        if (!digitalItem) {
+            showBanner('ℹ️ No Digital option — skipping.', '#8e44ad');
+            advance(); return;
+        }
 
-        // Read tralbum data
         var tb = getTralbumData();
         if (!tb || !tb.itemId || !tb.itemType) {
-            log('Step 3: missing itemId or itemType in tralbum data');
+            log('Step 3: missing itemId or itemType');
             showBanner('⚠️ Could not read release data — skipping.', '#e67e22');
             advance(); return;
         }
-        log('Step 3: ' + JSON.stringify(tb));
-
-        var crumb = getCrumb();
-        log('Step 4: crumb=' + crumb);
+        log('Step 3: title="' + tb.title + '" type=' + tb.itemType + '(' + itemTypeCode(tb.itemType) + ') id=' + tb.itemId + ' bandId=' + tb.bandId + ' price=' + tb.minPrice);
 
         showBanner('🛒 Adding "' + tb.title + '" (£' + tb.minPrice.toFixed(2) + ') to cart…');
 
-        var result = await addToCart(tb.itemType, tb.itemId, tb.minPrice, crumb);
-        log('Step 5: result=' + JSON.stringify(result));
+        var result = await addToCart(tb);
+        log('Step 4 raw: ' + result.raw.substring(0, 300));
 
-        if (result.ok) {
-            showBanner('✅ Added "' + tb.title + '" to cart! (' + queue.length + ' remaining)', '#27ae60');
+        // Bandcamp returns { ok: true, ... } on success
+        var succeeded = result.ok && result.parsed && result.parsed.ok === true;
+        if (succeeded) {
+            showBanner('✅ Added "' + tb.title + '" to cart! (' + queue.length + ' left)', '#27ae60');
         } else {
-            // Parse the response — Bandcamp returns JSON even on errors
             var errMsg = '';
-            try {
-                var parsed = JSON.parse(result.responseText);
-                errMsg = parsed.error || parsed.message || result.responseText.substring(0, 100);
-            } catch (_) {
-                errMsg = result.responseText.substring(0, 100);
+            if (result.parsed) {
+                // Pull out the first error reason if present
+                try { errMsg = result.parsed.errors[0].reason; } catch (_) {}
+                if (!errMsg) errMsg = JSON.stringify(result.parsed).substring(0, 120);
+            } else {
+                errMsg = result.raw.substring(0, 120);
             }
-            log('Step 5: FAILED — ' + errMsg);
-            showBanner('⚠️ Cart API failed for "' + tb.title + '": ' + errMsg, '#e67e22');
+            log('Step 4 FAILED: status=' + result.status + ' err=' + errMsg);
+            showBanner('⚠️ Failed for "' + tb.title + '": ' + errMsg, '#e67e22');
         }
 
         setTimeout(advance, ADVANCE_DELAY);
