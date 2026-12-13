@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      7.41
+// @version      7.42
 // @description  Queues every digital release on a Bandcamp /music page and POSTs
 //               each directly to the Bandcamp cart API — no modal interaction
 //               except for NYP releases, where the modal is opened briefly to
@@ -37,9 +37,9 @@
 //               Using an <a> (same element type as #sidecartCheckout) ensures
 //               Bandcamp's CSS rules apply correctly, giving an exact visual
 //               match. No confirmation prompt. Page reloads after emptying.
-//               v7.41: switched Empty Cart element from <button> to <a> so that
-//               the buttonLink/notSkinnable CSS rules (which target <a>) apply
-//               correctly, fixing the height/style mismatch.
+//               v7.42: added border-radius:4px and text-decoration:none to the
+//               Empty Cart link's inline style so its appearance and hover
+//               behaviour match the native Checkout button exactly.
 // @author       You
 // @match        *://*.bandcamp.com/music
 // @match        *://*.bandcamp.com/album/*
@@ -84,7 +84,7 @@
 
     // ── Logging ──────────────────────────────────────────────────────────────────
 
-    function log(msg) { console.log('[BC-Cart v7.41] ' + msg); }
+    function log(msg) { console.log('[BC-Cart v7.42] ' + msg); }
     function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
 
     // ── Stat helpers ─────────────────────────────────────────────────────────────
@@ -623,13 +623,13 @@
     // CSS rules for a.buttonLink and a.notSkinnable apply correctly, giving an
     // exact visual match without any hand-rolled colour or padding overrides.
     //
-    // Structural inline styles retained:
-    //   display:block     — <a> defaults to inline
-    //   width:100%        — fills the footer column
-    //   margin-bottom:6px — separates it from the summary row below
-    //
-    // "Disabled" state during operation is achieved with pointer-events:none
-    // and opacity:0.5, since <a> has no disabled attribute.
+    // Inline styles:
+    //   display:block       — <a> defaults to inline
+    //   width:100%          — fills the footer column
+    //   margin-bottom:6px   — separates it from the summary row below
+    //   border-radius:4px   — matches the Checkout button's rounded corners
+    //   text-decoration:none— suppresses the browser-default underline on hover
+    //   box-sizing:border-box
 
     function injectEmptyCartButton() {
         var FOOTER_ID   = 'sidecartFooter';
@@ -654,9 +654,14 @@
             btn.className   = 'buttonLink notSkinnable';
             btn.textContent = 'Empty Cart';
 
-            // Structural overrides only; all cosmetics come from .buttonLink.
-            btn.style.cssText =
-                'display:block; width:100%; margin-bottom:6px; box-sizing:border-box;';
+            btn.style.cssText = [
+                'display:block',
+                'width:100%',
+                'margin-bottom:6px',
+                'box-sizing:border-box',
+                'border-radius:4px',
+                'text-decoration:none',
+            ].join('; ') + ';';
 
             footer.insertBefore(btn, footer.firstChild);
             log('injectEmptyCartButton: <a> injected into #' + FOOTER_ID);
