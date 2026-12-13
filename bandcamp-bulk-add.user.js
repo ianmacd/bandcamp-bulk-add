@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      7.79
+// @version      7.80
 // @description  Queues every digital release on a Bandcamp /music page and POSTs
 //               each directly to the Bandcamp cart API. The buy dialog is never
 //               opened: the minimum for a name-your-price release is read from
@@ -323,6 +323,20 @@
 //               Renamed: needsModal is now isNYP, and modalIso is now floorIso.
 //               The IP_COUNTRY_CODE setting is gone: the discount check and the
 //               discounted add work without a country code.
+//               v7.80: both full-digital-discography warnings (the floating one
+//               in discographyCheck and the note below the buy links in
+//               showDiscogNote) end with a link, "Add discography to cart.",
+//               that adds the discography bundle (see addDiscographyToCart). The
+//               rules are those for a single release: the discount code for the
+//               page's own host is tried first, then the label's (a code stacks
+//               with the offer's own discount); the price limit is compared with
+//               the discounted price; the reply is checked as usual. The bundle
+//               is sent as req=add with item_type "b" and the bundle's own id
+//               (see findBundleData / itemTypeCode). The side cart is not built
+//               in place for a bundle (its row layout has not been observed), so
+//               the page is reloaded once and the banner is restored. The link
+//               does nothing while a run is active in the tab (press Abort
+//               first), since it uses the run's tracking keys.
 // @author       You
 // @match        *://*.bandcamp.com/music
 // @match        *://*.bandcamp.com/album/*
@@ -415,7 +429,7 @@
 
     // What this page added to the cart, kept so that the side cart can be
     // updated when the run ends here: { tb, result, iso }. Null when this page
-    // added nothing. Set in processPage.
+    // added nothing. Set in processPage (and in addDiscographyToCart).
     var lastAdd = null;
 
     // Set when this page's release was skipped for being at or over its
@@ -577,7 +591,7 @@
     // ── Logging ──────────────────────────────────────────────────────────────────
 
     function log(msg) {
-        console.log('[BC-Cart v7.79] ' + msg);
+        console.log('[BC-Cart v7.80] ' + msg);
         // Remember why the in-place side-cart update failed (shown after a
         // fallback reload).
         var m = /^(?:updateSideCartInPlace: |refreshSideCart: the in-place update threw: )(.*)$/.exec(msg);
@@ -912,6 +926,17 @@
             return okA;
         }
 
+        // A discography bundle (v7.80). Building its row by hand would need the
+        // layout of a bundle row in the side cart, which has not been observed,
+        // and a wrong guess would show a broken row. Returning false makes
+        // refreshSideCart reload the page once (the banner is restored), after
+        // which Bandcamp draws the side cart itself. (A full-cart reply, above,
+        // is handled for a bundle as for any other item.)
+        if (typeCode === 'b') {
+            log('updateSideCartInPlace: discography row not built in place (row layout not observed)');
+            return false;
+        }
+
         // ── Incremental reply: add the row and update the summary ──
         if (reply.id == null || !reply.currency) {
             log('updateSideCartInPlace: the reply has no row id or currency: ' +
@@ -1161,12 +1186,15 @@
                Math.random().toString(36).substring(2, 10);
     }
 
+    // The one-letter item type that Bandcamp's cart and discount requests use.
     function itemTypeCode(itemType) {
         if (!itemType) return 'a';
         var t = itemType.toLowerCase();
         if (t === 'album')   return 'a';
         if (t === 'track')   return 't';
         if (t === 'package') return 'p';
+        // The full-discography offer (v7.80); see "Discography bundle".
+        if (t === 'bundle')  return 'b';
         return 'a';
     }
 
@@ -1379,6 +1407,12 @@
             ' cost more. To buy the discography ' +
             'instead: press Abort, press Empty cart, then use "Buy Digital ' +
             'Discography" on this page.';
+        // (v7.80) The "Add discography to cart." link ends the warning. It is
+        // appended after textContent is set, because setting textContent would
+        // remove it. During a run the link only reports that a run is active
+        // (see addDiscographyToCart); it works once Abort has been pressed.
+        ui.msg.appendChild(document.createTextNode(' '));
+        ui.msg.appendChild(makeDiscogLink('#fff'));
         log('Discography warning shown (first in run: ' + first + ')');
 
         if (!first) return;
@@ -2396,6 +2430,158 @@
         });
     }
 
+    // ── Discography bundle (v7.80) ───────────────────────────────────────────────
+    //
+    // The "Full Digital Discography" offer is an item of its own, of type
+    // "bundle", not an album. Observed (grupobatuque.bandcamp.com) in the view
+    // model that the offer's click handler, fullDiscographyBuyDialog, is bound
+    // to:
+    //
+    //   { id: 2317823, type: "bundle", selling_band_id: 676211961,
+    //     set_price: 39.75, minimum_price: 39.75, tralbum_count: 10, art_id, … }
+    //
+    // The price is already reduced by the offer's own discount (25% there). The
+    // buy dialog's "Add to cart" calls Cart.add_to_cart with item_type "b" and
+    // item_id = the bundle's id, and its code check uses item=b<id>; a discount
+    // code takes a further reduction off the offer's price (the two stack).
+    // lookupDiscount and addToCart already do the same for any item, so the
+    // bundle goes through them like a release (see itemTypeCode). Nothing here
+    // opens the dialog. The "bundle" id is NOT the page's own item id: the
+    // page's TralbumData describes the release being viewed.
+
+    // The bundle's data object, or null. First choice is the view model bound
+    // to the offer's click handler (as observed); failing that, any object with
+    // type "bundle" in TralbumData or in the #pagedata blob (searched to a
+    // limited depth; "seen" guards against cycles, and DOM nodes are skipped).
+    function findBundleData() {
+        var W = pageWin();
+        try {   // 1. the view model the offer's click handler is bound to
+            var li = findDiscographyItem();
+            var el = li && (li.querySelector('.band-link') || li);
+            var vm = el && W.ko && W.ko.dataFor(el);
+            if (vm && vm.type === 'bundle' && vm.id) return vm;
+        } catch (_) {}
+        var blob = null;   // 2. any bundle object in TralbumData or the page blob
+        try { blob = JSON.parse(document.getElementById('pagedata').getAttribute('data-blob')); } catch (_) {}
+        var seen = new Set();
+        function walk(o, d) {
+            if (!o || typeof o !== 'object' || d > 6 || seen.has(o)) return null;
+            try { if (o instanceof Node) return null; } catch (_) {}
+            seen.add(o);
+            if (o.type === 'bundle' && o.id && o.selling_band_id) return o;
+            var keys = Object.keys(o);
+            for (var i = 0; i < keys.length; i++) {
+                var r = null;
+                try { r = walk(o[keys[i]], d + 1); } catch (_) {}
+                if (r) return r;
+            }
+            return null;
+        }
+        return walk(W.TralbumData, 0) || walk(blob, 0);
+    }
+
+    // The bundle in the shape that lookupDiscount, addToCart and the side-cart
+    // code expect of a release (compare getTralbumData), or null. The price is
+    // the bundle's own: minimum_price, else set_price. The currency is the
+    // seller's (item_sellers in #pagedata, keyed by the bundle's
+    // selling_band_id), else the page's. isNYP is false: a bundle has a fixed
+    // price. bandId is the page's band_id from data-tralbum, as for a release.
+    function getBundleTb() {
+        var b = findBundleData();
+        if (!b) { log('discography: bundle data not found on the page'); return null; }
+        var base = getTralbumData(null);
+        if (!base) return null;
+        var seller = null;
+        try {
+            var blob = JSON.parse(document.getElementById('pagedata').getAttribute('data-blob'));
+            seller = blob.item_sellers[b.selling_band_id];
+        } catch (_) {}
+        var iso   = String((seller && seller.currency) || base.currency || '').toUpperCase();
+        var price = Number(b.minimum_price) > 0 ? Number(b.minimum_price) : Number(b.set_price);
+        log('discography: bundle ' + b.id + ', price ' + price + ' ' + iso + ', seller ' + b.selling_band_id);
+        return { itemType: 'bundle', itemId: b.id, bandId: base.bandId, minPrice: price,
+                 isNYP: false, currency: iso, title: b.title || 'full digital discography',
+                 artist: base.artist, url: base.url, artId: b.art_id || null,
+                 releases: b.tralbum_count || 0 };
+    }
+
+    // Adds the discography to the cart; resolves { ok, text }. The rules are
+    // those of processPage for a single release: the code for the page's own
+    // host is tried first, then the label's (discountCandidates); the price
+    // limit is compared with the discounted price; the reply is checked by
+    // addToCart. Differences: there is no queue, no statistics and no
+    // discography warning, and the outcome is shown in a banner. It refuses
+    // while a run is active in this tab, because it resets the cart-tracking
+    // keys (resetCartTracking) that the run is using.
+    async function addDiscographyToCart() {
+        if (stGet(ACTIVE_KEY, '')) return { ok: false, text: 'A run is in progress in this tab. Press Abort first.' };
+        var tb = getBundleTb();
+        if (!tb || !(tb.minPrice > 0)) return { ok: false, text: 'The discography price could not be read from the page.' };
+        var iso = /^[A-Z]{3}$/.test(tb.currency) ? tb.currency : resolveItemIso(tb, '', '', '', '');
+
+        // Discount code. Unlike processPage, nothing is added at the full price
+        // here when ADD_AT_FULL_PRICE_IF_CODE_FAILS is false.
+        var cands = discountCandidates();
+        var disc  = cands.length ? await resolveDiscount(tb, cands) : null;
+        if (cands.length && !disc && !ADD_AT_FULL_PRICE_IF_CODE_FAILS)
+            return { ok: false, text: 'Not added: no discount code was accepted.' };
+        if (disc) tb.minPrice = disc.price;   // what is sent and compared with the limit
+
+        var limit = getLimitFor(iso);
+        if (limit && tb.minPrice >= limit)
+            return { ok: false, text: 'Not added: ' + iso + ' ' + tb.minPrice.toFixed(2) +
+                                      ' is at or over your limit of ' + limit + '.' };
+
+        // Cleared before and after: a baseline from an earlier add (which may
+        // have been a different cart state) must not be compared with this
+        // reply, and nothing is left behind for a later run.
+        resetCartTracking();
+        var res = await addToCart(tb, iso, disc);
+        resetCartTracking();
+        if (!res.ok) return { ok: false, text: 'Not added: ' + (res.reason || 'the cart request failed') + '.' };
+
+        var shown = iso + ' ' + tb.minPrice.toFixed(2);
+        showBanner('✅ Discography added to the cart (' + shown +
+                   (disc ? ', code "' + disc.code + '"' : '') + ').', '#27ae60');
+        // As for a release: refreshSideCart updates the side cart. For a bundle
+        // that means one reload (see updateSideCartInPlace).
+        lastAdd = { tb: tb, result: res, iso: iso };
+        refreshSideCart('');
+        return { ok: true, text: 'Discography added.' };
+    }
+
+    // The "Add discography to cart." link that ends both discography warnings
+    // (a separate sentence, so that the words "full digital discography" stay
+    // plain text). "colour" is optional: the floating warning passes white (the
+    // page's link colour would be hard to read on its amber background); the
+    // note under the buy links passes none and keeps the page's own.
+    function makeDiscogLink(colour) {
+        var a = document.createElement('a');
+        a.className = 'bc-discog-add';
+        a.href = '#';
+        a.textContent = 'Add discography to cart.';
+        a.style.cursor = 'pointer';
+        if (colour) { a.style.setProperty('color', colour, 'important'); a.style.textDecoration = 'underline'; }
+        var busy = false;   // one add at a time; a second click is ignored
+        a.addEventListener('click', async function (e) {
+            e.preventDefault();
+            if (busy) return;
+            busy = true;
+            a.textContent = 'Adding discography…';
+            var r;
+            try { r = await addDiscographyToCart(); }
+            catch (err) { log('addDiscographyToCart threw: ' + err); r = { ok: false, text: 'Not added: ' + err }; }
+            // Success: the link stays busy and disabled, so that the discography
+            // cannot be added twice by accident.
+            if (r.ok) { a.textContent = r.text; a.style.pointerEvents = 'none'; return; }
+            // Failure: say why, and let the user try again.
+            a.textContent = 'Add discography to cart.';
+            showBanner('⚠️ ' + r.text, AMBER);
+            busy = false;
+        });
+        return a;
+    }
+
     // ── Empty-cart helpers ───────────────────────────────────────────────────────
 
     // Empties the cart with Bandcamp's own request:
@@ -3353,7 +3539,8 @@
             note.textContent = '⚠️ ' + notes.join(' ');
         }
 
-        // Tell the user about a discography offer before the run is started.
+        // Tell the user about a discography offer before the run is started,
+        // and (v7.80) offer to add the discography instead.
         (function showDiscogNote() {
             var offer = readDiscographyOffer();
             if (!offer) return;
@@ -3373,6 +3560,10 @@
                 describeDiscographyOffer(offer) +
                 '. Adding releases individually ' + discogCostVerb(offer) +
                 ' cost more than buying it.';
+            // The link is appended after textContent is set, which would
+            // otherwise remove it. White, as in the floating warning.
+            note.appendChild(document.createTextNode(' '));
+            note.appendChild(makeDiscogLink('#fff'));
             row.insertAdjacentElement('afterend', note);
         })();
 
