@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      7.75
+// @version      7.76
 // @description  Queues every digital release on a Bandcamp /music page and POSTs
 //               each directly to the Bandcamp cart API — no modal interaction
 //               except for NYP releases, where the modal is opened briefly to
@@ -270,6 +270,12 @@
 //               remain, and all findings of one reply are shown in one prompt.
 //               The last sync_num is kept in SYNC_KEY. A change made after the
 //               final release has been added cannot be detected.
+//               v7.76: the full-discography warnings now say that adding
+//               releases one by one "will" cost more, rather than "may", when
+//               the offer states a discount (see discogCostVerb). Without a
+//               stated discount the wording stays "may". Applies to both the
+//               floating warning (discographyCheck) and the note below the buy
+//               links (showDiscogNote).
 // @author       You
 // @match        *://*.bandcamp.com/music
 // @match        *://*.bandcamp.com/album/*
@@ -439,7 +445,7 @@
     // ── Logging ──────────────────────────────────────────────────────────────────
 
     function log(msg) {
-        console.log('[BC-Cart v7.75] ' + msg);
+        console.log('[BC-Cart v7.76] ' + msg);
         // Remember why the in-place side-cart update failed (shown after a
         // fallback reload).
         var m = /^(?:updateSideCartInPlace: |refreshSideCart: the in-place update threw: )(.*)$/.exec(msg);
@@ -1126,6 +1132,12 @@
         return parts.length ? ' (' + parts.join(', ') + ')' : '';
     }
 
+    // "will" when the offer states a discount (buying the releases one by one
+    // then certainly costs more), otherwise "may" (v7.76).
+    function discogCostVerb(offer) {
+        return (offer && parseInt(offer.discount, 10) > 0) ? 'will' : 'may';
+    }
+
     // ── Discography warning ──────────────────────────────────────────────────────
 
     function ensureDiscogBox() {
@@ -1198,7 +1210,8 @@
         ui.msg.textContent =
             '⚠️ This page offers the FULL DIGITAL DISCOGRAPHY' +
             describeDiscographyOffer(offer) + '. ' +
-            'Adding releases one by one may cost more. To buy the discography ' +
+            'Adding releases one by one ' + discogCostVerb(offer) +
+            ' cost more. To buy the discography ' +
             'instead: press Abort, press Empty cart, then use "Buy Digital ' +
             'Discography" on this page.';
         log('Discography warning shown (first in run: ' + first + ')');
@@ -3162,7 +3175,8 @@
             });
             note.textContent = '⚠️ This page offers the full digital discography' +
                 describeDiscographyOffer(offer) +
-                '. Adding releases individually may cost more than buying it.';
+                '. Adding releases individually ' + discogCostVerb(offer) +
+                ' cost more than buying it.';
             row.insertAdjacentElement('afterend', note);
         })();
 
