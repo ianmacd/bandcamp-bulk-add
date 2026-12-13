@@ -1,11 +1,12 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      7.56
+// @version      7.59
 // @description  Queues every digital release on a Bandcamp /music page and POSTs
 //               each directly to the Bandcamp cart API — no modal interaction
 //               except for NYP releases, where the modal is opened briefly to
-//               read absoluteMinCurrency from the Knockout viewmodel.
+//               read absoluteMinCurrency from the Knockout viewmodel, and is
+//               then closed again (see closeBuyModal).
 //               NYP detection (either):
 //                 - freeDownloadPage != null in data-tralbum
 //                 - "name your price" text in any .buyItemExtra element of the
@@ -101,6 +102,17 @@
 //               the count has three or more digits: the links now read "just
 //               this" and "this and N following items" ("item" when N is 1).
 //               Tooltips, menu commands and banners still say "release(s)".
+//               v7.57: fixed a false cart-wipe detection for name-your-price
+//               releases with a zero minimum: their payment is reported in
+//               additional_contribution_total, so the subtotal is 0. The wipe
+//               check now uses subtotal + additional_contribution_total.
+//               v7.58: the buy dialog opened to read a name-your-price minimum
+//               is now closed reliably (close control, Escape key, overlay,
+//               then hiding as a last resort); previously it stayed open when
+//               the page was not navigated away from, as after "just this".
+//               v7.59: the buy dialog's own close control
+//               (.ui-dialog-titlebar-close, a jQuery UI dialog) is now tried
+//               first, scoped to the dialog itself.
 // @author       You
 // @match        *://*.bandcamp.com/music
 // @match        *://*.bandcamp.com/album/*
@@ -162,7 +174,7 @@
 
     // ── Logging ──────────────────────────────────────────────────────────────────
 
-    function log(msg) { console.log('[BC-Cart v7.56] ' + msg); }
+    function log(msg) { console.log('[BC-Cart v7.59] ' + msg); }
     function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
 
     // ── Stat helpers ─────────────────────────────────────────────────────────────
@@ -853,6 +865,125 @@
         }
     }
 
+    // ── Closing the buy dialog ───────────────────────────────────────────────────
+    //
+    // The buy dialog is a jQuery UI dialog (root: div.ui-dialog.nu-dialog; its
+    // close control is a.ui-dialog-titlebar-close). Because Bandcamp may change
+    // the markup, several methods are tried in turn, each followed by a check
+    // that the price field has gone:
+    //   1. a close control found inside the dialog (the jQuery UI titlebar
+    //      control first, then other known selectors, then anything labelled
+    //      "close"/"cancel" or showing ×);
+    //   2. the Escape key;
+    //   3. a click on the dialog's overlay;
+    //   4. last resort: hiding the dialog.
+    // Which method worked is logged. If 1–3 all fail, the dialog's HTML is
+    // logged as well.
+
+    function isShown(el) {
+        if (!el || !el.isConnected) return false;
+        if (!el.getClientRects().length) return false;
+        var s = getComputedStyle(el);
+        return s.visibility !== 'hidden' && s.display !== 'none';
+    }
+
+    // The outermost fixed-position / role=dialog ancestor of the price field,
+    // never going up into the part of the page that holds the buy item. If no
+    // such ancestor exists, the outermost ancestor below that point is used.
+    function findModalRoot(input, digitalItem) {
+        var best = null, top = null;
+        for (var n = input.parentElement;
+             n && n !== document.body && n !== document.documentElement;
+             n = n.parentElement) {
+            if (digitalItem && n.contains(digitalItem)) break;
+            top = n;
+            if (getComputedStyle(n).position === 'fixed' ||
+                n.getAttribute('role') === 'dialog' ||
+                n.getAttribute('aria-modal') === 'true') {
+                best = n;
+            }
+        }
+        return best || top;
+    }
+
+    function findCloseControl(root) {
+        // The dialog's own jQuery UI close control, scoped to this dialog.
+        if (root) {
+            var titlebarClose = root.querySelector('.ui-dialog-titlebar-close');
+            if (titlebarClose && isShown(titlebarClose)) return titlebarClose;
+        }
+        var known = [
+            '.lightbox-closer', '[data-bind*="closeOverlay"]', '.close-overlay',
+            '.lightbox-parent .close', '.lightbox-content .close',
+            'a[href="#close"]', '.overlay-closer',
+        ];
+        for (var i = 0; i < known.length; i++) {
+            var k = Array.from(document.querySelectorAll(known[i])).find(isShown);
+            if (k) return k;
+        }
+        if (!root) return null;
+        var bySelector = Array.from(root.querySelectorAll(
+            '[aria-label*="close" i], [title*="close" i], [class*="close" i], ' +
+            '[id*="close" i], [data-bind*="close" i], [data-bind*="cancel" i]'));
+        var byText = Array.from(root.querySelectorAll('a, button, span, div')).filter(function (e) {
+            return !e.children.length &&
+                   /^(×|✕|✖|x|close|cancel)$/i.test(e.textContent.trim());
+        });
+        return bySelector.concat(byText).find(isShown) || null;
+    }
+
+    async function closeBuyModal(input, digitalItem) {
+        var root = findModalRoot(input, digitalItem);
+        log('closeBuyModal: dialog root = ' + (root
+            ? '<' + root.tagName.toLowerCase() + ' id="' + root.id +
+              '" class="' + root.className + '">'
+            : '(not found)'));
+
+        function gone() { return !isShown(input); }
+
+        // 1. A close control.
+        var control = findCloseControl(root);
+        if (control) {
+            log('closeBuyModal: clicking <' + control.tagName.toLowerCase() +
+                ' class="' + control.className + '">');
+            control.click();
+            await wait(400);
+            if (gone()) { log('closeBuyModal: closed by the close control'); return; }
+        } else {
+            log('closeBuyModal: no close control found');
+        }
+
+        // 2. The Escape key.
+        [input, document, window].forEach(function (target) {
+            ['keydown', 'keyup'].forEach(function (type) {
+                target.dispatchEvent(new KeyboardEvent(type, {
+                    key: 'Escape', code: 'Escape', keyCode: 27, which: 27,
+                    bubbles: true, cancelable: true,
+                }));
+            });
+        });
+        await wait(400);
+        if (gone()) { log('closeBuyModal: closed by the Escape key'); return; }
+
+        // 3. The overlay.
+        var overlay = document.querySelector('.lightbox-bg') ||
+                      document.querySelector('.lightbox-parent') ||
+                      root;
+        if (overlay) {
+            overlay.click();
+            await wait(400);
+            if (gone()) { log('closeBuyModal: closed by clicking the overlay'); return; }
+        }
+
+        // 4. Last resort: hide it.
+        log('closeBuyModal: methods 1–3 failed; dialog HTML: ' +
+            (root ? root.outerHTML.replace(/\s+/g, ' ').substring(0, 1500) : '(no root)'));
+        if (root) root.style.setProperty('display', 'none', 'important');
+        if (overlay && overlay !== root) overlay.style.setProperty('display', 'none', 'important');
+        document.body.style.overflow = '';
+        log('closeBuyModal: dialog hidden (still open for the page; reload to reset it)');
+    }
+
     // ── Modal min-price reader (NYP only) ────────────────────────────────────────
 
     async function readModalMinPrice(digitalItem) {
@@ -887,25 +1018,7 @@
         }
 
         await wait(100);
-        var closer =
-            document.querySelector('.lightbox-closer') ||
-            document.querySelector('[data-bind*="closeOverlay"]') ||
-            document.querySelector('.close-overlay') ||
-            document.querySelector('.lightbox-parent .close') ||
-            document.querySelector('.lightbox-content .close') ||
-            document.querySelector('a[href="#close"]') ||
-            document.querySelector('.overlay-closer');
-
-        if (closer) {
-            log('readModalMinPrice: closing via "' + (closer.className || closer.tagName) + '"');
-            closer.click();
-        } else {
-            var backdrop =
-                document.querySelector('.lightbox-parent') ||
-                document.querySelector('.lightbox-bg');
-            if (backdrop) backdrop.click();
-        }
-        await wait(150);
+        await closeBuyModal(input, digitalItem);
 
         return { minPrice: minPrice, displayCurrency: displayCurrency };
     }
@@ -966,8 +1079,10 @@
     //
     //   B. Incremental reply (id, sync_num, subtotal; no cart_data). This is a
     //      normal success. It lists no items, so the only available check is the
-    //      running subtotal: 0 or below, or lower than after the previous add,
-    //      means the cart has been emptied or replaced → wiped:true
+    //      running cart total (subtotal + additional_contribution_total; the
+    //      latter carries the payment for name-your-price releases with a zero
+    //      minimum): 0 or below, or lower than after the previous add, means the
+    //      cart has been emptied or replaced → wiped:true
     //
     // Any other shape is a failed release (wiped:false), not a wipe.
     async function addToCart(tb) {
@@ -1037,25 +1152,35 @@
         }
 
         // ── Shape B: incremental reply ──
+        // The cart total is the subtotal plus any "additional contribution".
+        // Name-your-price releases with a zero minimum are reported with a
+        // subtotal of 0 and the amount paid in additional_contribution_total.
         var subtotal = parseFloat(reply.subtotal);
         if (reply.id != null && reply.sync_num != null && !isNaN(subtotal)) {
-            var prevSub = parseFloat(GM_getValue(SUBTOTAL_KEY, ''));
+            var contribution = parseFloat(reply.additional_contribution_total);
+            if (isNaN(contribution) || contribution < 0) contribution = 0;
+            var cartTotal = subtotal + contribution;
+            var prevSub   = parseFloat(GM_getValue(SUBTOTAL_KEY, ''));
 
-            if (subtotal <= 0) {
+            if (cartTotal <= 0) {
                 return {
                     ok: false, wiped: true, parsed: reply,
-                    reason: 'the server reported a cart subtotal of ' + subtotal,
+                    reason: 'the server reported a cart total of ' + cartTotal +
+                            ' (subtotal ' + subtotal + ', additional contribution ' +
+                            contribution + ')',
                 };
             }
-            if (!isNaN(prevSub) && subtotal < prevSub - 0.005) {
+            if (!isNaN(prevSub) && cartTotal < prevSub - 0.005) {
                 return {
                     ok: false, wiped: true, parsed: reply,
-                    reason: 'the cart subtotal fell from ' + prevSub + ' to ' + subtotal,
+                    reason: 'the cart total fell from ' + prevSub + ' to ' + cartTotal,
                 };
             }
-            GM_setValue(SUBTOTAL_KEY, subtotal);
+            GM_setValue(SUBTOTAL_KEY, cartTotal);
             log('addToCart: incremental reply; cart row id=' + reply.id +
-                ' sync_num=' + reply.sync_num + ' subtotal=' + subtotal);
+                ' sync_num=' + reply.sync_num + ' subtotal=' + subtotal +
+                ' additional_contribution_total=' + contribution +
+                ' → cart total=' + cartTotal);
 
             // The reply's "currency" is the cart's display currency, not the
             // item's, so it is deliberately not returned as cartCurrency.
