@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      7.36
+// @version      7.37
 // @description  Queues every digital release on a Bandcamp /music page and POSTs
 //               each directly to the Bandcamp cart API — no modal interaction
 //               except for NYP releases, where the modal is opened briefly to
@@ -35,6 +35,9 @@
 //               A small "Empty Cart" button is injected into the cart inset
 //               widget (top-right of every matched page) when the cart is
 //               non-empty, offering a one-click way to clear all items.
+//               v7.37: fixed cart-widget selector — added tagName guard to
+//               prevent matching <title> or other non-container elements;
+//               removed the over-broad [id*="shopping"] selector.
 // @author       You
 // @match        *://*.bandcamp.com/music
 // @match        *://*.bandcamp.com/album/*
@@ -79,7 +82,7 @@
 
     // ── Logging ──────────────────────────────────────────────────────────────────
 
-    function log(msg) { console.log('[BC-Cart v7.36] ' + msg); }
+    function log(msg) { console.log('[BC-Cart v7.37] ' + msg); }
     function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
 
     // ── Stat helpers ─────────────────────────────────────────────────────────────
@@ -586,6 +589,9 @@
 
     // ── Empty-cart helpers ───────────────────────────────────────────────────────
 
+    // Valid container tag names — used to guard against matching <title>, <meta>, etc.
+    var CONTAINER_TAGS = { DIV: true, SECTION: true, ASIDE: true, NAV: true, UL: true, OL: true, FORM: true };
+
     // Fetch all current cart item IDs via req=cart.
     function fetchCartItemIds() {
         return new Promise(function (resolve) {
@@ -615,27 +621,44 @@
     }
 
     // Inject the "Empty Cart" button into the cart widget once it appears.
-    // The button is placed as a small inline link inside the cart header/footer.
-    // It hides itself when the cart is empty.
     function injectEmptyCartButton() {
-        // Bandcamp renders the cart inset as a div with class "shopping-cart" or
-        // similar. We try several selectors in priority order and observe for
-        // whichever appears first, then inject once.
+        // Selectors tried in priority order. Only elements whose tagName is in
+        // CONTAINER_TAGS are accepted — this prevents false matches on <title>,
+        // <meta>, or other non-container elements that happen to carry a
+        // matching id or class (e.g. <title>shopping-cart</title>).
         var CART_SELECTORS = [
-            '.shopping-cart',
-            '#shopping_cart',
-            '.cart-widget',
-            '[id*="shopping"]',
+            '#sidecartWrap',      // Bandcamp's slide-out cart panel (album/track pages)
+            '#cart-dropdown',     // dropdown variant seen on some themes
+            '.cart-dropdown',     // class variant
+            '.shopping_cart',     // underscore variant used in some Bandcamp JS
+            '#shopping-cart-bar', // bar variant
+            '.shopping-cart',     // hyphen variant
+            '#shopping_cart',     // id underscore variant
+            '.cart-widget',       // generic widget class
+            '#cart',              // plain id
+            '.cart',              // plain class — tried last as it is very common
         ];
 
         var injected = false;
+
+        function isValidContainer(el) {
+            return el && CONTAINER_TAGS[el.tagName];
+        }
 
         function tryInject() {
             if (injected) return;
             var cartEl = null;
             for (var i = 0; i < CART_SELECTORS.length; i++) {
-                cartEl = document.querySelector(CART_SELECTORS[i]);
-                if (cartEl) break;
+                var candidate = document.querySelector(CART_SELECTORS[i]);
+                if (candidate && isValidContainer(candidate)) {
+                    cartEl = candidate;
+                    break;
+                }
+                if (candidate) {
+                    // Log the rejected false-match so we can diagnose future issues.
+                    log('injectEmptyCartButton: rejected non-container match — selector="' +
+                        CART_SELECTORS[i] + '" tagName=' + candidate.tagName);
+                }
             }
             if (!cartEl) return;
             injected = true;
@@ -643,40 +666,34 @@
         }
 
         function doInject(cartEl) {
-            // Build a small, muted "Empty cart" link-style button.
             var btn = document.createElement('button');
             btn.id          = 'bc-empty-cart-btn';
             btn.textContent = 'Empty cart';
             Object.assign(btn.style, {
-                display:         'inline-block',
-                marginTop:       '6px',
-                padding:         '2px 7px',
-                fontSize:        '11px',
-                lineHeight:      '1.5',
-                cursor:          'pointer',
-                border:          '1px solid #aaa',
-                borderRadius:    '3px',
-                background:      'transparent',
-                color:           '#999',
-                fontFamily:      'inherit',
-                verticalAlign:   'middle',
-                opacity:         '0.75',
-                transition:      'opacity 0.15s',
+                display:       'inline-block',
+                marginTop:     '6px',
+                padding:       '2px 7px',
+                fontSize:      '11px',
+                lineHeight:    '1.5',
+                cursor:        'pointer',
+                border:        '1px solid #aaa',
+                borderRadius:  '3px',
+                background:    'transparent',
+                color:         '#999',
+                fontFamily:    'inherit',
+                verticalAlign: 'middle',
+                opacity:       '0.75',
+                transition:    'opacity 0.15s',
             });
             btn.addEventListener('mouseover', function () { btn.style.opacity = '1'; });
             btn.addEventListener('mouseout',  function () { btn.style.opacity = '0.75'; });
 
-            // Insert at the bottom of the cart widget.
             cartEl.appendChild(btn);
             log('injectEmptyCartButton: button injected into ' +
-                (cartEl.id || cartEl.className || cartEl.tagName));
+                cartEl.tagName + '#' + (cartEl.id || '(no-id)') +
+                '.' + (cartEl.className || '(no-class)'));
 
-            // Show/hide based on cart state — observe the cart widget for
-            // changes so we react when items are added/removed externally.
             function syncVisibility() {
-                // A non-empty Bandcamp cart shows at least one item row.
-                // We check for any <li> or element with "cart-item" in the class,
-                // or fall back to a text-content heuristic (presence of a price).
                 var hasItems =
                     !!cartEl.querySelector('li') ||
                     !!cartEl.querySelector('[class*="item"]') ||
@@ -703,8 +720,8 @@
                     btn.textContent   = 'Already empty';
                     btn.style.opacity = '0.5';
                     setTimeout(function () {
-                        btn.textContent = 'Empty cart';
-                        btn.disabled    = false;
+                        btn.textContent   = 'Empty cart';
+                        btn.disabled      = false;
                         btn.style.opacity = '0.75';
                     }, 2000);
                     return;
@@ -729,7 +746,6 @@
                 }
                 btn.style.opacity = '0.5';
 
-                // After a brief pause, reset the button and re-check visibility.
                 setTimeout(function () {
                     btn.textContent   = 'Empty cart';
                     btn.disabled      = false;
@@ -747,7 +763,6 @@
                 if (injected) obs.disconnect();
             });
             obs.observe(document.body, { childList: true, subtree: true });
-            // Give up after 20 s.
             setTimeout(function () { obs.disconnect(); }, 20000);
         }
     }
