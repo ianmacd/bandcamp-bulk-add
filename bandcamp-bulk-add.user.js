@@ -1,13 +1,14 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      7.15
+// @version      7.17
 // @description  Queues every digital release on a Bandcamp /music page and POSTs
 //               each directly to the Bandcamp cart API — no modal interaction
 //               except for NYP releases, where the modal is opened briefly to
 //               read absoluteMinCurrency from the Knockout viewmodel.
 //               NYP detection: freeDownloadPage != null in data-tralbum.
-//               Currency is read from cart_data.items in the API response.
+//               Currency symbol is read from the visible DOM price text.
+//               Already-owned releases are detected and skipped.
 // @author       You
 // @match        *://*.bandcamp.com/music
 // @match        *://*.bandcamp.com/album/*
@@ -31,7 +32,7 @@
 
     const path = location.pathname.replace(/\/$/, '');
 
-    function log(msg) { console.log('[BC-Cart v7.15] ' + msg); }
+    function log(msg) { console.log('[BC-Cart v7.17] ' + msg); }
     function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
 
     function waitForElement(selector, timeoutMs) {
@@ -114,9 +115,9 @@
                 else if (!isNaN(mn) && mn > 0) minPrice = mn;
             }
 
-            // tb.currency and current.price_currency are not always present;
-            // currency is resolved from cart_data.items in the API response
-            // as a fallback in addToCart().
+            // tb.currency / current.price_currency are not always present;
+            // the DOM price text is used as the primary currency source in
+            // processPage(), so this is a best-effort pre-fill only.
             var currency = tb.currency || current.price_currency || '';
 
             log('getTralbumData: freeDownloadPage=' + (tb.freeDownloadPage ? 'SET' : 'null') +
@@ -258,31 +259,10 @@
             return { ok: false, parsed: addResult.parsed };
         }
 
-        // Read currency from the item entry in cart_data.items — the top-level
-        // cart_data.currency is the session currency (always USD), but each
-        // item carries its own currency field which is correct.
-        var currency = tb.currency || '';
-        if (!currency) {
-            try {
-                var items = addResult.parsed.cart_data.items;
-                for (var i = 0; i < items.length; i++) {
-                    if (String(items[i].item_id) === String(tb.itemId)) {
-                        currency = items[i].currency || '';
-                        break;
-                    }
-                }
-                if (!currency && items.length) {
-                    currency = items[items.length - 1].currency || '';
-                }
-            } catch (_) {}
-        }
-        log('addToCart: currency resolved to "' + currency + '"');
-
         return {
             ok:         true,
             parsed:     addResult.parsed,
             libraryMin: tb.minPrice,
-            currency:   currency,
         };
     }
 
@@ -345,7 +325,7 @@
 
         log('Step 1: waiting for script[data-tralbum]…');
         try { await waitForElement('script[data-tralbum]'); }
-        catch (_) { showBanner('⚠️ No tralbum data — skipping.', '#e67e22'); setTimeout(advance, SKIP_DELAY); return; }
+        catch (_) { showBanner('⚠️ No tralbum data — skipping. (' + queue.length + ' remaining)', '#e67e22'); setTimeout(advance, SKIP_DELAY); return; }
         await wait(300);
 
         log('Step 2: checking for Digital buy item…');
@@ -355,6 +335,18 @@
         });
         if (!digitalItem) {
             showBanner('ℹ️ No Digital option — skipping. (' + queue.length + ' remaining)', '#8e44ad');
+            setTimeout(advance, SKIP_DELAY); return;
+        }
+
+        // Step 2b: check whether we already own this release.
+        var alreadyOwned =
+            !!digitalItem.querySelector('.own-item-icon') ||
+            /you own this/i.test(digitalItem.textContent);
+        if (alreadyOwned) {
+            var ownedTitle = document.querySelector('h2.trackTitle') ||
+                             document.querySelector('#name-section h2');
+            var ownedName = ownedTitle ? ownedTitle.textContent.trim() : '(unknown)';
+            showBanner('❤️ Already owned: "' + ownedName + '" — skipping. (' + queue.length + ' remaining)', '#27ae60');
             setTimeout(advance, SKIP_DELAY); return;
         }
 
@@ -368,9 +360,24 @@
             ' id=' + tb.itemId + ' needsModal=' + tb.needsModal +
             ' minPrice=' + tb.minPrice + ' currency=' + tb.currency);
 
+        // Build displayCurrency from the visible price text in the buy panel,
+        // which is always present and always reflects the item's own currency.
+        // Fall back to the ISO code from data-tralbum if the DOM yields nothing.
+        var displayCurrency = '';
+        var priceEl = digitalItem.querySelector('.price, .buyItemNyp, .notranslate');
+        if (priceEl) {
+            var priceText = priceEl.textContent.trim();
+            var symMatch  = priceText.match(/^([^\d\s]+)/);
+            if (symMatch) displayCurrency = symMatch[1].trim();
+            log('displayCurrency from DOM price text "' + priceText + '" → "' + displayCurrency + '"');
+        }
+        if (!displayCurrency) {
+            displayCurrency = currencyDisplay(tb.currency);
+            log('displayCurrency from ISO fallback → "' + displayCurrency + '"');
+        }
+
         // Step 4: NYP releases only — open the modal to read absoluteMinCurrency
         // from the Knockout viewmodel, then close it before any API call.
-        var displayCurrency = currencyDisplay(tb.currency);
         if (tb.needsModal) {
             log('Step 4: NYP release — reading library minimum from modal…');
             var modalResult = await readModalMinPrice(digitalItem);
@@ -389,11 +396,6 @@
         var result = await addToCart(tb);
 
         if (result.ok) {
-            // For non-NYP releases, displayCurrency was built from tb.currency
-            // which may be empty. Update it now from the resolved cart currency.
-            if (!tb.needsModal && result.currency) {
-                displayCurrency = currencyDisplay(result.currency);
-            }
             showBanner('✅ Added "' + tb.title + '" at ' + displayCurrency +
                        result.libraryMin.toFixed(2) + ' (' + queue.length + ' left)', '#27ae60');
         } else {
