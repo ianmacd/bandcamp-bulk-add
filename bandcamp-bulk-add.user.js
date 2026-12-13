@@ -1,13 +1,14 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      7.17
+// @version      7.18
 // @description  Queues every digital release on a Bandcamp /music page and POSTs
 //               each directly to the Bandcamp cart API — no modal interaction
 //               except for NYP releases, where the modal is opened briefly to
 //               read absoluteMinCurrency from the Knockout viewmodel.
 //               NYP detection: freeDownloadPage != null in data-tralbum.
-//               Currency symbol is read from the visible DOM price text.
+//               Currency is extracted from data-tralbum JSON by regex, falling
+//               back to scanning all inline script blocks.
 //               Already-owned releases are detected and skipped.
 // @author       You
 // @match        *://*.bandcamp.com/music
@@ -32,7 +33,7 @@
 
     const path = location.pathname.replace(/\/$/, '');
 
-    function log(msg) { console.log('[BC-Cart v7.17] ' + msg); }
+    function log(msg) { console.log('[BC-Cart v7.18] ' + msg); }
     function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
 
     function waitForElement(selector, timeoutMs) {
@@ -115,10 +116,26 @@
                 else if (!isNaN(mn) && mn > 0) minPrice = mn;
             }
 
-            // tb.currency / current.price_currency are not always present;
-            // the DOM price text is used as the primary currency source in
-            // processPage(), so this is a best-effort pre-fill only.
+            // Try every available source for the item currency, in order of
+            // reliability. tb.currency and current.price_currency are not
+            // always present, so fall back to regex scanning.
             var currency = tb.currency || current.price_currency || '';
+
+            // Fallback 1: regex scan of the raw data-tralbum JSON string.
+            if (!currency) {
+                var rawJson = el.getAttribute('data-tralbum');
+                var cm = rawJson.match(/"currency"\s*:\s*"([A-Z]{3})"/);
+                if (cm) currency = cm[1];
+            }
+
+            // Fallback 2: scan all inline <script> blocks on the page.
+            if (!currency) {
+                var scripts = document.querySelectorAll('script:not([src])');
+                for (var s = 0; s < scripts.length; s++) {
+                    var cm2 = scripts[s].textContent.match(/"currency"\s*:\s*"([A-Z]{3})"/);
+                    if (cm2) { currency = cm2[1]; break; }
+                }
+            }
 
             log('getTralbumData: freeDownloadPage=' + (tb.freeDownloadPage ? 'SET' : 'null') +
                 ' minimum_price=' + current.minimum_price +
@@ -360,21 +377,8 @@
             ' id=' + tb.itemId + ' needsModal=' + tb.needsModal +
             ' minPrice=' + tb.minPrice + ' currency=' + tb.currency);
 
-        // Build displayCurrency from the visible price text in the buy panel,
-        // which is always present and always reflects the item's own currency.
-        // Fall back to the ISO code from data-tralbum if the DOM yields nothing.
-        var displayCurrency = '';
-        var priceEl = digitalItem.querySelector('.price, .buyItemNyp, .notranslate');
-        if (priceEl) {
-            var priceText = priceEl.textContent.trim();
-            var symMatch  = priceText.match(/^([^\d\s]+)/);
-            if (symMatch) displayCurrency = symMatch[1].trim();
-            log('displayCurrency from DOM price text "' + priceText + '" → "' + displayCurrency + '"');
-        }
-        if (!displayCurrency) {
-            displayCurrency = currencyDisplay(tb.currency);
-            log('displayCurrency from ISO fallback → "' + displayCurrency + '"');
-        }
+        // displayCurrency is built from the ISO code resolved in getTralbumData().
+        var displayCurrency = currencyDisplay(tb.currency);
 
         // Step 4: NYP releases only — open the modal to read absoluteMinCurrency
         // from the Knockout viewmodel, then close it before any API call.
