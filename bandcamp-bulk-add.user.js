@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      7.46
+// @version      7.47
 // @description  Queues every digital release on a Bandcamp /music page and POSTs
 //               each directly to the Bandcamp cart API — no modal interaction
 //               except for NYP releases, where the modal is opened briefly to
@@ -26,7 +26,9 @@
 //               the correct /music grid — using the label's Bandcamp host when
 //               a "More from <Label>" (.back-to-label-link) anchor is present,
 //               otherwise the artist's own host — then queues the current
-//               release plus all following ones.
+//               release plus all following ones. If the current release is not
+//               in that grid (or the grid cannot be read), only the current
+//               release is processed and an amber warning explains why.
 //               Grid URLs are read by merging server-rendered <li> anchors
 //               (first ~16, in correct grid order) with the data-client-items
 //               JSON attribute on <ol#music-grid> (remaining releases).
@@ -43,28 +45,23 @@
 //               Using an <a> (same element type as #sidecartCheckout) ensures
 //               Bandcamp's CSS rules apply correctly. No confirmation prompt.
 //               Page reloads after emptying.
-//               v7.41: switched Empty Cart element from <button> to <a> so that
-//               the buttonLink/notSkinnable CSS rules (which target <a>) apply
-//               correctly, fixing the height/style mismatch.
-//               v7.42: added border-radius:4px and text-decoration:none to the
-//               Empty Cart link's inline style so its appearance and hover
-//               behaviour match the native Checkout button exactly.
-//               v7.43: set background:#8E2525 on the Empty Cart link — the exact
-//               HSL counterpart of the Checkout button's #4F8E25 (same saturation
-//               and lightness, hue rotated from 96° to 0°) — to signal its
-//               destructive nature whilst remaining visually coherent.
-//               v7.44: corrected button label from "Empty Cart" to "Empty cart".
-//               v7.45: NYP releases with a zero floor but no free-download page
-//               were mistaken for fixed-price. Added "name your price" DOM text
-//               detection (and, wrongly, minimum_price == 0).
-//               v7.46: removed minimum_price == 0 as an NYP signal — fixed-price
-//               releases also report minimum_price 0, so they were wrongly sent
-//               through the modal and added at the currency-wide minimum (£0.50)
-//               instead of their fixed price. All .buyItemExtra elements are now
-//               checked for "name your price". Added a modal fallback for
-//               non-NYP releases with no determinable price, and extra
-//               diagnostic logging (is_set_price, set_price, download_pref,
-//               .buyItemExtra texts).
+//               v7.41: switched Empty Cart element from <button> to <a>.
+//               v7.42: added border-radius and text-decoration to match Checkout.
+//               v7.43: Empty cart background #8E2525 (HSL counterpart of #4F8E25).
+//               v7.44: corrected button label to "Empty cart".
+//               v7.45: added "name your price" DOM-text NYP detection.
+//               v7.46: removed minimum_price == 0 as an NYP signal; all
+//               .buyItemExtra elements checked; modal fallback; extra logging.
+//               v7.47: (1) cart-wipe protection — every req=add reply is now
+//               validated (must contain cart items, must contain the item just
+//               added, and the item count must not shrink). If the server
+//               returns an empty cart the queue is halted immediately with a
+//               red banner and the full reply is logged. Previously such a
+//               reply was reported as "Added" and the queue carried on.
+//               (2) When the current release is not in the linked grid, only
+//               that release is processed, with an amber explanation, instead
+//               of silently queueing from position 0. (3) When a digital item
+//               has no .buyItemExtra, its HTML is logged for diagnosis.
 // @author       You
 // @match        *://*.bandcamp.com/music
 // @match        *://*.bandcamp.com/album/*
@@ -88,12 +85,15 @@
     const TOTAL_KEY     = 'bc_cart_total';
     const NEXT_KEY      = 'bc_cart_next';
     const DELAY_KEY     = 'bc_cart_delay';
+    const CARTCOUNT_KEY = 'bc_cart_count';
     const DELAY_DEFAULT = 1500;
 
     const STAT_ADDED  = 'bc_stat_added';
     const STAT_OWNED  = 'bc_stat_owned';
     const STAT_NODIG  = 'bc_stat_nodig';
     const STAT_FAILED = 'bc_stat_failed';
+
+    const AMBER = '#d68910';
 
     const path = location.pathname.replace(/\/$/, '');
     const isAlbumOrTrack = /^\/(album|track)\//.test(path);
@@ -109,7 +109,7 @@
 
     // ── Logging ──────────────────────────────────────────────────────────────────
 
-    function log(msg) { console.log('[BC-Cart v7.46] ' + msg); }
+    function log(msg) { console.log('[BC-Cart v7.47] ' + msg); }
     function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
 
     // ── Stat helpers ─────────────────────────────────────────────────────────────
@@ -239,6 +239,7 @@
         GM_deleteValue(ACTIVE_KEY);
         GM_deleteValue(TOTAL_KEY);
         GM_deleteValue(NEXT_KEY);
+        GM_deleteValue(CARTCOUNT_KEY);
         GM_deleteValue(STAT_ADDED);
         GM_deleteValue(STAT_OWNED);
         GM_deleteValue(STAT_NODIG);
@@ -603,6 +604,13 @@
         });
     }
 
+    // addToCart validates the server's reply:
+    //   - cart_data.items must be a non-empty array, otherwise the server has
+    //     returned a blank cart (observed when a free/e-mail-download track was
+    //     posted) → { ok:false, wiped:true }
+    //   - the item count must not be lower than after the previous add
+    //     → { ok:false, wiped:true }
+    //   - the item just added must be present → otherwise { ok:false, wiped:false }
     async function addToCart(tb) {
         var typeCode = itemTypeCode(tb.itemType);
 
@@ -623,31 +631,44 @@
             return { ok: false, parsed: result.parsed };
         }
 
+        var items = null;
+        try { items = result.parsed.cart_data.items; } catch (_) {}
+        var itemCount = Array.isArray(items) ? items.length : 0;
+        var prevCount = parseInt(GM_getValue(CARTCOUNT_KEY, ''), 10);
+
+        if (itemCount === 0) {
+            return {
+                ok: false, wiped: true, parsed: result.parsed,
+                reason: 'the server returned a cart containing no items',
+            };
+        }
+        if (!isNaN(prevCount) && itemCount < prevCount) {
+            return {
+                ok: false, wiped: true, parsed: result.parsed,
+                reason: 'the cart shrank from ' + prevCount + ' to ' + itemCount + ' item(s)',
+            };
+        }
+        GM_setValue(CARTCOUNT_KEY, itemCount);
+        log('addToCart: cart now holds ' + itemCount + ' item(s)');
+
+        var present = items.some(function (it) {
+            return String(it.item_id) === String(tb.itemId);
+        });
+        if (!present) {
+            return {
+                ok: false, wiped: false, parsed: result.parsed,
+                reason: 'the item is not in the cart returned by the server',
+            };
+        }
+
         var cartCurrency = '';
-        try {
-            var items = result.parsed.cart_data.items;
-            if (Array.isArray(items)) {
-                for (var i = 0; i < items.length; i++) {
-                    if (String(items[i].item_id) === String(tb.itemId)) {
-                        cartCurrency = items[i].currency || '';
-                        log('addToCart: cart_data item currency = "' + cartCurrency + '"');
-                        break;
-                    }
-                }
-                if (!cartCurrency && items.length) {
-                    for (var j = items.length - 1; j >= 0; j--) {
-                        if (items[j].currency && items[j].currency !== 'USD') {
-                            cartCurrency = items[j].currency;
-                            log('addToCart: cart_data fallback currency = "' + cartCurrency + '"');
-                            break;
-                        }
-                    }
-                    if (!cartCurrency && items[items.length - 1].currency) {
-                        cartCurrency = items[items.length - 1].currency;
-                    }
-                }
+        for (var i = 0; i < items.length; i++) {
+            if (String(items[i].item_id) === String(tb.itemId)) {
+                cartCurrency = items[i].currency || '';
+                log('addToCart: cart_data item currency = "' + cartCurrency + '"');
+                break;
             }
-        } catch (_) {}
+        }
 
         return { ok: true, parsed: result.parsed, libraryMin: tb.minPrice, cartCurrency: cartCurrency };
     }
@@ -694,8 +715,7 @@
     //   border-radius:4px   — matches the Checkout button's rounded corners
     //   text-decoration:none— suppresses the browser-default underline on hover
     //   background:#8E2525  — HSL counterpart of Checkout's #4F8E25 (hue 96°→0°,
-    //                         same saturation and lightness); signals destructive
-    //                         action whilst remaining visually coherent
+    //                         same saturation and lightness)
     //
     // "Disabled" state during operation uses pointer-events:none + opacity:0.5,
     // since <a> has no disabled attribute.
@@ -835,6 +855,11 @@
         var domSymbol = readDomPriceSymbol(digitalItem);
         log('Step 2c: DOM price symbol = "' + domSymbol + '"');
 
+        if (!digitalItem.querySelector('.buyItemExtra')) {
+            log('Step 2d: digital item has no .buyItemExtra (possible free/e-mail download model). HTML: ' +
+                digitalItem.outerHTML.replace(/\s+/g, ' ').substring(0, 1500));
+        }
+
         var tb = getTralbumData(digitalItem);
         if (!tb || !tb.itemId || !tb.itemType) {
             incStat(STAT_FAILED);
@@ -875,6 +900,23 @@
 
         var result = await addToCart(tb);
 
+        if (result.wiped) {
+            incStat(STAT_FAILED);
+            var haltSummary = buildSummary();
+            var fullReply = '';
+            try { fullReply = JSON.stringify(result.parsed).substring(0, 2000); } catch (_) {}
+            log('CART WIPE DETECTED at "' + tb.title + '" (id ' + tb.itemId +
+                ', type ' + tb.itemType + ', unit_price ' + tb.minPrice.toFixed(2) +
+                '): ' + result.reason + '. Full reply: ' + fullReply);
+            aborted = true;
+            clearQueueState();
+            hideAbortButton();
+            showBanner('🚨 Queue halted at "' + tb.title + '": ' + result.reason +
+                       '. The cart may have been emptied by this release. So far: ' +
+                       haltSummary + '.', '#c0392b');
+            return;
+        }
+
         if (result.ok) {
             incStat(STAT_ADDED);
             if (!displayCurrency && result.cartCurrency) {
@@ -889,6 +931,7 @@
             if (result.parsed && result.parsed.errors) {
                 try { errMsg = result.parsed.errors[0].reason; } catch (_) {}
             }
+            if (!errMsg && result.reason) errMsg = result.reason;
             if (!errMsg) errMsg = 'no detail available';
             log('Step 5 FAILED: ' + errMsg);
             showBanner('⚠️ Failed' + progressStr + ' for "' + tb.title +
@@ -945,6 +988,7 @@
                 GM_setValue(ACTIVE_KEY,   '1');
                 GM_setValue(TOTAL_KEY,    urls2.length);
                 GM_setValue(NEXT_KEY,     urls2[0]);
+                GM_deleteValue(CARTCOUNT_KEY);
                 GM_setValue(STAT_ADDED,   0);
                 GM_setValue(STAT_OWNED,   0);
                 GM_setValue(STAT_NODIG,   0);
@@ -1060,29 +1104,56 @@
         GM_registerMenuCommand('🛒 Add This + All Following Releases to Cart',
             function () { btn.click(); });
 
-        var musicUrl   = getMusicPageUrl();
-        var cachedUrls = null;
+        var musicUrl     = getMusicPageUrl();
+        var cachedUrls   = null;
+        var singleReason = null;   // set when only this release will be processed
+
+        function describeSingleReason(allUrls) {
+            if (allUrls && allUrls.length) {
+                return 'it is not listed in the release grid at ' + musicUrl +
+                       ' (' + allUrls.length + ' releases)';
+            }
+            return 'the release grid at ' + musicUrl + ' could not be read';
+        }
+
+        function showNote(text) {
+            var note = document.getElementById('bc-bulk-note');
+            if (!note) {
+                note = document.createElement('div');
+                note.id = 'bc-bulk-note';
+                Object.assign(note.style, {
+                    margin:       '0 0 8px 0',
+                    padding:      '8px 12px',
+                    background:   AMBER,
+                    color:        '#fff',
+                    borderRadius: '6px',
+                    fontSize:     '12px',
+                    lineHeight:   '1.4',
+                    maxWidth:     '420px',
+                });
+                btn.insertAdjacentElement('afterend', note);
+            }
+            note.textContent = '⚠️ ' + text;
+        }
 
         fetchGridUrls(musicUrl, function (allUrls) {
-            if (!allUrls || !allUrls.length) {
-                btn.textContent   = '🛒 Add This + All Following Releases to Cart';
-                btn.disabled      = false;
-                btn.style.opacity = '1';
-                cachedUrls = [];
-                return;
+            cachedUrls = allUrls || [];
+
+            var idx = cachedUrls.indexOf(normaliseUrl(location.href));
+
+            if (idx < 0) {
+                singleReason = describeSingleReason(cachedUrls);
+                log('Phase 2b prefetch: current release not found (grid size ' +
+                    cachedUrls.length + ') → single-release mode');
+                btn.textContent = '🛒 Add This Release Only to Cart';
+                showNote('Only this release will be processed because ' + singleReason + '.');
+            } else {
+                var followCount = cachedUrls.length - idx - 1;
+                log('Phase 2b prefetch: idx=' + idx +
+                    ' of ' + cachedUrls.length + ' → followCount=' + followCount);
+                btn.textContent = '🛒 Add This + ' + followCount + ' Following Releases to Cart';
             }
 
-            cachedUrls = allUrls;
-
-            var currentUrl  = normaliseUrl(location.href);
-            var idx         = allUrls.indexOf(currentUrl);
-            if (idx < 0) idx = 0;
-            var followCount = allUrls.length - idx - 1;
-
-            log('Phase 2b prefetch: idx=' + idx +
-                ' of ' + allUrls.length + ' → followCount=' + followCount);
-
-            btn.textContent   = '🛒 Add This + ' + followCount + ' Following Releases to Cart';
             btn.disabled      = false;
             btn.style.opacity = '1';
         });
@@ -1093,34 +1164,39 @@
             btn.textContent   = '⏳ Starting…';
 
             function startQueue(allUrls) {
-                if (!allUrls || !allUrls.length) {
-                    showBanner('⚠️ No releases found at ' + musicUrl, '#c0392b');
-                    btn.disabled      = false;
-                    btn.style.opacity = '1';
-                    btn.textContent   = '🛒 Add This + All Following Releases to Cart';
-                    return;
-                }
-
                 var currentUrl = normaliseUrl(location.href);
-                var idx = allUrls.indexOf(currentUrl);
+                var idx = (allUrls && allUrls.length) ? allUrls.indexOf(currentUrl) : -1;
                 log('Phase 2b click: currentUrl=' + currentUrl +
-                    ' idx=' + idx + ' total=' + allUrls.length);
-                if (idx < 0) { idx = 0; }
+                    ' idx=' + idx + ' total=' + (allUrls ? allUrls.length : 0));
 
-                var queueRest     = allUrls.slice(idx + 1);
+                var single = idx < 0;
+                var queueRest;
+                if (single) {
+                    singleReason = describeSingleReason(allUrls);
+                    showNote('Only this release will be processed because ' + singleReason + '.');
+                    queueRest = [];
+                } else {
+                    queueRest = allUrls.slice(idx + 1);
+                }
                 var fromHereTotal = queueRest.length + 1;
 
                 GM_setValue(QUEUE_KEY,   JSON.stringify(queueRest));
                 GM_setValue(ACTIVE_KEY,  '1');
                 GM_setValue(TOTAL_KEY,   fromHereTotal);
+                GM_deleteValue(CARTCOUNT_KEY);
                 GM_setValue(STAT_ADDED,  0);
                 GM_setValue(STAT_OWNED,  0);
                 GM_setValue(STAT_NODIG,  0);
                 GM_setValue(STAT_FAILED, 0);
 
-                log('Phase 2b: queued ' + queueRest.length + ' after current');
-                showBanner('▶ Processing this release + ' +
-                           queueRest.length + ' following…');
+                if (single) {
+                    log('Phase 2b: single-release mode (' + singleReason + ')');
+                    showBanner('▶ Processing this release only (' + singleReason + ')…', AMBER);
+                } else {
+                    log('Phase 2b: queued ' + queueRest.length + ' after current');
+                    showBanner('▶ Processing this release + ' +
+                               queueRest.length + ' following…');
+                }
 
                 showAbortButton();
 
@@ -1133,7 +1209,12 @@
                         var summary = buildSummary();
                         clearQueueState();
                         hideAbortButton();
-                        showBanner('✅ Done: ' + summary + '.', '#27ae60');
+                        if (singleReason) {
+                            showBanner('⚠️ Only this release was processed because ' +
+                                       singleReason + '. Result: ' + summary + '.', AMBER);
+                        } else {
+                            showBanner('✅ Done: ' + summary + '.', '#27ae60');
+                        }
                         log('Queue complete. Summary: ' + summary);
                         return;
                     }
