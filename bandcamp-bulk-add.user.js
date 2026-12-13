@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      7.43
+// @version      7.44
 // @description  Queues every digital release on a Bandcamp /music page and POSTs
 //               each directly to the Bandcamp cart API — no modal interaction
 //               except for NYP releases, where the modal is opened briefly to
@@ -32,7 +32,7 @@
 //               prompt is shown on the next album/track page load.
 //               A summary banner at the end shows counts of added, already
 //               owned, no digital option, and failed releases.
-//               An "Empty Cart" <a> element with classes buttonLink notSkinnable
+//               An "Empty cart" <a> element with classes buttonLink notSkinnable
 //               is injected into #sidecartFooter above the checkout button.
 //               Using an <a> (same element type as #sidecartCheckout) ensures
 //               Bandcamp's CSS rules apply correctly. No confirmation prompt.
@@ -47,6 +47,7 @@
 //               HSL counterpart of the Checkout button's #4F8E25 (same saturation
 //               and lightness, hue rotated from 96° to 0°) — to signal its
 //               destructive nature whilst remaining visually coherent.
+//               v7.44: corrected button label from "Empty Cart" to "Empty cart".
 // @author       You
 // @match        *://*.bandcamp.com/music
 // @match        *://*.bandcamp.com/album/*
@@ -91,7 +92,7 @@
 
     // ── Logging ──────────────────────────────────────────────────────────────────
 
-    function log(msg) { console.log('[BC-Cart v7.43] ' + msg); }
+    function log(msg) { console.log('[BC-Cart v7.44] ' + msg); }
     function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
 
     // ── Stat helpers ─────────────────────────────────────────────────────────────
@@ -624,7 +625,7 @@
         ]);
     }
 
-    // Inject the "Empty Cart" link into #sidecartFooter.
+    // Inject the "Empty cart" link into #sidecartFooter.
     //
     // Uses an <a> element (same type as #sidecartCheckout) so that Bandcamp's
     // CSS rules for a.buttonLink and a.notSkinnable apply correctly, giving an
@@ -663,7 +664,7 @@
             btn.id          = 'bc-empty-cart-btn';
             btn.href        = 'javascript:void(0)';
             btn.className   = 'buttonLink notSkinnable';
-            btn.textContent = 'Empty Cart';
+            btn.textContent = 'Empty cart';
 
             btn.style.cssText = [
                 'display:block',
