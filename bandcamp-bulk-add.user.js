@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      7.39
+// @version      7.40
 // @description  Queues every digital release on a Bandcamp /music page and POSTs
 //               each directly to the Bandcamp cart API — no modal interaction
 //               except for NYP releases, where the modal is opened briefly to
@@ -32,13 +32,14 @@
 //               prompt is shown on the next album/track page load.
 //               A summary banner at the end shows counts of added, already
 //               owned, no digital option, and failed releases.
-//               A small "Empty Cart" button is injected into #sidecartFooter
-//               (Bandcamp's cart slide-out panel) above the checkout button,
-//               visible only when the cart is non-empty. Styled to match the
-//               Checkout button. No confirmation prompt. Page reloads after
-//               emptying to reflect the updated cart state.
-//               v7.39: Empty Cart button restyled to match Checkout; confirm()
-//               prompt removed; page reloads after cart is emptied.
+//               An "Empty Cart" button is injected into #sidecartFooter above
+//               the checkout button. It carries Bandcamp's own buttonLink and
+//               notSkinnable classes so the site stylesheet governs all sizing,
+//               colour, and hover states — matching the Checkout button exactly.
+//               No confirmation prompt. Page reloads after emptying.
+//               v7.40: Empty Cart button now uses className = 'buttonLink
+//               notSkinnable' instead of hand-rolled inline styles, eliminating
+//               the height discrepancy with the Checkout button.
 // @author       You
 // @match        *://*.bandcamp.com/music
 // @match        *://*.bandcamp.com/album/*
@@ -83,7 +84,7 @@
 
     // ── Logging ──────────────────────────────────────────────────────────────────
 
-    function log(msg) { console.log('[BC-Cart v7.39] ' + msg); }
+    function log(msg) { console.log('[BC-Cart v7.40] ' + msg); }
     function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
 
     // ── Stat helpers ─────────────────────────────────────────────────────────────
@@ -618,12 +619,18 @@
 
     // Inject the "Empty Cart" button into #sidecartFooter.
     //
-    // v7.39 changes:
-    //   • Styled to match Bandcamp's own #sidecartCheckout button
-    //     (green background, white text, full-width, bold).
-    //   • No confirm() prompt — acts immediately.
-    //   • Calls location.reload() after emptying so the cart panel
-    //     visually reflects the now-empty state.
+    // Confirmed live DOM structure:
+    //   DIV#sidecartFooter
+    //     DIV#sidecartSummary
+    //     A#sidecartCheckout.buttonLink.notSkinnable
+    //
+    // The button is assigned className = 'buttonLink notSkinnable' so that
+    // Bandcamp's own stylesheet governs all sizing, colour, and hover states,
+    // making it an exact visual match for the Checkout button.
+    // Three structural inline styles are retained:
+    //   display:block   — <button> defaults to inline, <a> to inline-block
+    //   width:100%      — fills the footer column as the checkout link does
+    //   margin-bottom   — separates it from the summary row above
 
     function injectEmptyCartButton() {
         var FOOTER_ID   = 'sidecartFooter';
@@ -644,32 +651,12 @@
             btn.id          = 'bc-empty-cart-btn';
             btn.textContent = 'Empty Cart';
 
-            // Styled to match Bandcamp's #sidecartCheckout anchor button:
-            // full-width, green background, white text, bold, rounded.
-            Object.assign(btn.style, {
-                display:       'block',
-                width:         '100%',
-                marginBottom:  '6px',
-                padding:       '10px 0',
-                fontSize:      '14px',
-                fontWeight:    'bold',
-                fontFamily:    'inherit',
-                lineHeight:    '1.4',
-                textAlign:     'center',
-                cursor:        'pointer',
-                border:        'none',
-                borderRadius:  '4px',
-                background:    '#4ea64e',
-                color:         '#fff',
-                boxSizing:     'border-box',
-                transition:    'background 0.15s',
-            });
-            btn.addEventListener('mouseover', function () {
-                btn.style.background = '#3d8f3d';
-            });
-            btn.addEventListener('mouseout', function () {
-                if (!btn.disabled) btn.style.background = '#4ea64e';
-            });
+            // Inherit Bandcamp's own button styling from the site stylesheet.
+            btn.className = 'buttonLink notSkinnable';
+
+            // Structural overrides only — cosmetics are left to the stylesheet.
+            btn.style.cssText =
+                'display:block; width:100%; margin-bottom:6px; box-sizing:border-box;';
 
             footer.insertBefore(btn, footer.firstChild);
             log('injectEmptyCartButton: button injected into #' + FOOTER_ID);
@@ -690,9 +677,8 @@
             }
 
             btn.addEventListener('click', async function () {
-                btn.disabled        = true;
-                btn.style.background = '#888';
-                btn.textContent      = 'Fetching…';
+                btn.disabled      = true;
+                btn.textContent   = 'Fetching…';
 
                 log('Empty cart: fetching item IDs…');
                 var ids = await fetchCartItemIds();
