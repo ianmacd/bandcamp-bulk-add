@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      7.72
+// @version      7.74
 // @description  Queues every digital release on a Bandcamp /music page and POSTs
 //               each directly to the Bandcamp cart API — no modal interaction
 //               except for NYP releases, where the modal is opened briefly to
@@ -236,9 +236,26 @@
 //               now the li.buyItem with class "digital"; any item with class
 //               "package", an order_package_link button or a data-pkg
 //               attribute is a package and is never accepted (see
-//               findDigitalItem / isPackageItem). The title match remains only
-//               as a fallback, and applies to non-package items. The
-//               discography finder also skips packages.
+//               findDigitalItem / isPackageItem).
+//               v7.73: (1) the title-based fallback in findDigitalItem is gone:
+//               tested on 198 live pages, every standalone digital item has
+//               class "digital". (2) The full-discography offer is recognised
+//               by its class, buyFullDiscography, as well as by its title.
+//               (3) A fall in the cart total (or item count) during a run no
+//               longer abandons the run. The release itself has been added; the
+//               likely cause is an item removed elsewhere (for example in
+//               another tab). The run is paused with a Resume / Stop prompt
+//               (see askAboutCartDrop), and Resume takes the lower figure as
+//               the new baseline. The wording "the cart may have been emptied"
+//               is gone. A blank cart or a total of zero still halts the run.
+//               v7.74: the cart-drop check of v7.73 missed most removals. It
+//               asked only whether the new total was lower than the previous
+//               one, which is false whenever the new release costs at least as
+//               much as the item removed (and a count that is unchanged after
+//               one removal and one addition was never flagged either). The
+//               total must now have risen by the release's price (when the
+//               item's currency is the cart's), and a full-cart reply is
+//               compared by row id (CARTIDS_KEY) instead of by count.
 // @author       You
 // @match        *://*.bandcamp.com/music
 // @match        *://*.bandcamp.com/album/*
@@ -267,6 +284,7 @@
     const TOTAL_KEY     = 'bc_cart_total';
     const NEXT_KEY      = 'bc_cart_next';
     const CARTCOUNT_KEY = 'bc_cart_count';
+    const CARTIDS_KEY   = 'bc_cart_ids';
     const SUBTOTAL_KEY  = 'bc_cart_subtotal';
     const DISCOG_KEY    = 'bc_cart_discog_paused';
     const RELOAD_KEY    = 'bc_cart_after_reload';
@@ -287,7 +305,7 @@
     const STAT_EXPENSIVE = 'bc_stat_expensive';
 
     const RUN_KEYS = [
-        QUEUE_KEY, ACTIVE_KEY, TOTAL_KEY, NEXT_KEY, CARTCOUNT_KEY, SUBTOTAL_KEY,
+        QUEUE_KEY, ACTIVE_KEY, TOTAL_KEY, NEXT_KEY, CARTCOUNT_KEY, CARTIDS_KEY, SUBTOTAL_KEY,
         DISCOG_KEY, RELOAD_KEY,
         STAT_ADDED, STAT_OWNED, STAT_NODIG, STAT_FAILED, STAT_FREE, STAT_EXPENSIVE,
     ];
@@ -406,7 +424,7 @@
     // ── Logging ──────────────────────────────────────────────────────────────────
 
     function log(msg) {
-        console.log('[BC-Cart v7.72] ' + msg);
+        console.log('[BC-Cart v7.74] ' + msg);
         // Remember why the in-place side-cart update failed (shown after a
         // fallback reload).
         var m = /^(?:updateSideCartInPlace: |refreshSideCart: the in-place update threw: )(.*)$/.exec(msg);
@@ -475,6 +493,7 @@
 
     function resetCartTracking() {
         stDel(CARTCOUNT_KEY);
+        stDel(CARTIDS_KEY);
         stDel(SUBTOTAL_KEY);
     }
 
@@ -1009,48 +1028,38 @@
                !!li.querySelector('.order_package_link, [data-pkg]');
     }
 
+    // The offer carries class "buyFullDiscography" (<li class="buyItem
+    // buyFullDiscography">); the title test is kept as a second signal.
     function isDiscographyItem(li) {
-        return /discography/i.test(buyItemTitle(li));
+        return li.classList.contains('buyFullDiscography') ||
+               /discography/i.test(buyItemTitle(li));
     }
 
-    // The release's own digital item, or undefined. Order of preference:
-    //   1. an li.buyItem with class "digital" that is not a package and not
-    //      the discography offer;
-    //   2. failing that (markup changed?), an item that is not a package and
-    //      not the discography offer, and whose title contains "digital".
-    // The first match is used; if several items carry class "digital", that is
-    // logged.
+    // The release's own digital item, or undefined: the first li.buyItem with
+    // class "digital" that is not a package. Tested on 198 live pages (v7.73):
+    // every standalone digital item has this class, and none of the items that
+    // lack it sells digital. There is deliberately no title-based fallback: a
+    // title can say anything, and picking the wrong item is worse than
+    // reporting "No Digital option". The diagnostic below lists what the page
+    // did offer, in case Bandcamp ever changes its markup.
     function findDigitalItem() {
         var items = Array.from(document.querySelectorAll('li.buyItem'));
-
-        var byClass = items.filter(function (li) {
-            return li.classList.contains('digital') &&
-                   !isPackageItem(li) && !isDiscographyItem(li);
+        var found = items.filter(function (li) {
+            return li.classList.contains('digital') && !isPackageItem(li);
         });
-        if (byClass.length) {
-            if (byClass.length > 1) {
-                log('findDigitalItem: ' + byClass.length +
+        if (found.length) {
+            if (found.length > 1) {
+                log('findDigitalItem: ' + found.length +
                     ' items have class "digital"; using the first');
             }
-            log('findDigitalItem: chose by class "digital": "' +
-                buyItemTitle(byClass[0]).trim() + '"');
-            return byClass[0];
+            log('findDigitalItem: chose "' + buyItemTitle(found[0]).trim() + '"');
+            return found[0];
         }
-
-        var byTitle = items.find(function (li) {
-            return !isPackageItem(li) && !isDiscographyItem(li) &&
-                   /digital/i.test(buyItemTitle(li));
-        });
-        if (byTitle) {
-            log('findDigitalItem: no item has class "digital"; fell back to the title: "' +
-                buyItemTitle(byTitle).trim() + '"');
-        } else {
-            log('findDigitalItem: no digital item among ' + items.length +
-                ' buy item(s): ' + JSON.stringify(items.map(function (li) {
-                    return { cls: li.className, title: buyItemTitle(li).trim().substring(0, 60) };
-                })));
-        }
-        return byTitle;
+        log('findDigitalItem: no digital item among ' + items.length +
+            ' buy item(s): ' + JSON.stringify(items.map(function (li) {
+                return { cls: li.className, title: buyItemTitle(li).trim().substring(0, 60) };
+            })));
+        return undefined;
     }
 
     function findDiscographyItem() {
@@ -1918,19 +1927,22 @@
     //      Checked as follows:
     //        - cart_data.items must be a non-empty array, otherwise the cart is
     //          blank                                      → wiped:true
-    //        - the item count must not be lower than after the previous add
-    //                                                     → wiped:true
+    //        - a row id that was in the cart after the previous add and is
+    //          missing now (v7.74: an item was removed elsewhere): the reply
+    //          is still ok but carries "drop"
     //        - the item just added must be present        → else wiped:false
     //
     //   B. Incremental reply (id, sync_num, subtotal; no cart_data). This is a
     //      normal success. It lists no items, so the only available check is the
     //      running cart total (subtotal + additional_contribution_total; the
     //      latter carries the payment for name-your-price releases with a zero
-    //      minimum): 0 or below, or lower than after the previous add, means the
-    //      cart has been emptied or replaced → wiped:true
+    //      minimum): 0 or below means a blank cart → wiped:true. A total that
+    //      has not risen by this release's price (v7.74) is still ok (the
+    //      release was added) but carries "drop": an item was probably removed
+    //      elsewhere.
     //
     // Any other shape is a failed release (wiped:false), not a wipe.
-    async function addToCart(tb) {
+    async function addToCart(tb, itemIso) {
         var typeCode = itemTypeCode(tb.itemType);
 
         var result = await cartRequest([
@@ -1965,19 +1977,37 @@
                     reason: 'the server returned a cart containing no items',
                 };
             }
-            if (!isNaN(prevCount) && itemCount < prevCount) {
-                return {
-                    ok: false, wiped: true, parsed: reply,
-                    reason: 'the cart shrank from ' + prevCount + ' to ' + itemCount + ' item(s)',
+            // The comparison is of row ids, not of counts. A count that is "not
+            // lower than before" proves nothing: removing one item elsewhere
+            // and adding this release leaves the count unchanged. Nothing is
+            // stored until the user has decided (drop.accept; see processPage).
+            var prevIds = [];
+            try { prevIds = JSON.parse(stGet(CARTIDS_KEY, '[]')); } catch (_) {}
+            if (!Array.isArray(prevIds)) prevIds = [];
+            var nowIds  = items.map(function (it) { return String(it.id); });
+            var goneIds = prevIds.filter(function (id) { return nowIds.indexOf(id) < 0; });
+            var countDrop = null;
+            if (goneIds.length) {
+                countDrop = {
+                    text:   goneIds.length + ' item(s) that were in the cart after the ' +
+                            'previous release (row id ' + goneIds.join(', ') +
+                            ') are no longer in it',
+                    accept: function () {
+                        stSet(CARTIDS_KEY, JSON.stringify(nowIds));
+                        stSet(CARTCOUNT_KEY, itemCount);
+                    },
                 };
+            } else {
+                stSet(CARTIDS_KEY, JSON.stringify(nowIds));
+                stSet(CARTCOUNT_KEY, itemCount);
             }
-            stSet(CARTCOUNT_KEY, itemCount);
             log('addToCart: full-cart reply; cart now holds ' + itemCount + ' item(s)');
 
             var present = items.some(function (it) {
                 return String(it.item_id) === String(tb.itemId);
             });
             if (!present) {
+                if (countDrop) countDrop.accept();   // the release failed: nothing to ask about
                 return {
                     ok: false, wiped: false, parsed: reply,
                     reason: 'the item is not in the cart returned by the server',
@@ -1993,7 +2023,8 @@
                 }
             }
 
-            return { ok: true, parsed: reply, libraryMin: tb.minPrice, cartCurrency: cartCurrency };
+            return { ok: true, parsed: reply, libraryMin: tb.minPrice,
+                     cartCurrency: cartCurrency, drop: countDrop };
         }
 
         // ── Shape B: incremental reply ──
@@ -2015,13 +2046,50 @@
                             contribution + ')',
                 };
             }
-            if (!isNaN(prevSub) && cartTotal < prevSub - 0.005) {
-                return {
-                    ok: false, wiped: true, parsed: reply,
-                    reason: 'the cart total fell from ' + prevSub + ' to ' + cartTotal,
+
+            // A lower total is not a failure: an item may have been removed
+            // elsewhere (another tab). The baseline is moved only when the user
+            // has decided (drop.accept; see processPage).
+            //
+            // The total must have risen by this release's price. Merely "not
+            // lower than before" proves nothing: removing a £7 item elsewhere
+            // and adding a £9 release leaves the total higher. The price is
+            // added only when the item's currency is the cart's, since
+            // otherwise the cart converts it; then only a plain fall is caught.
+            var cur = reply.currency ? reply.currency + ' ' : '';
+            var sameCur = !!itemIso && !!reply.currency &&
+                String(itemIso).toUpperCase() === String(reply.currency).toUpperCase();
+            var expected = sameCur ? prevSub + tb.minPrice : prevSub;
+            log('addToCart: total check: previous ' + prevSub + ', price ' +
+                tb.minPrice.toFixed(2) + ' ' + (itemIso || '?') + ', cart currency ' +
+                (reply.currency || '?') + ', expected at least ' +
+                (isNaN(expected) ? 'n/a' : expected.toFixed(2)) + ', actual ' +
+                cartTotal.toFixed(2) + ', sync_num ' + reply.sync_num);
+            var totalDrop = null;
+            if (!isNaN(prevSub) && cartTotal < expected - (sameCur ? 0.015 : 0.005)) {
+                totalDrop = {
+                    text:   sameCur
+                        ? 'the cart total is ' + cur + cartTotal.toFixed(2) + ', but it was ' +
+                          cur + prevSub.toFixed(2) + ' after the previous release, so with ' +
+                          'this release (' + cur + tb.minPrice.toFixed(2) + ') it should be ' +
+                          'at least ' + cur + expected.toFixed(2)
+                        : 'the cart total fell from ' + cur + prevSub.toFixed(2) +
+                          ' to ' + cur + cartTotal.toFixed(2),
+                    accept: function () { stSet(SUBTOTAL_KEY, cartTotal); },
                 };
+            } else {
+                stSet(SUBTOTAL_KEY, cartTotal);
             }
-            stSet(SUBTOTAL_KEY, cartTotal);
+            // Row ids are tracked here too, so that a later full-cart reply can
+            // be compared with them.
+            if (reply.id != null) {
+                var idsB = [];
+                try { idsB = JSON.parse(stGet(CARTIDS_KEY, '[]')); } catch (_) {}
+                if (!Array.isArray(idsB)) idsB = [];
+                if (idsB.indexOf(String(reply.id)) < 0) idsB.push(String(reply.id));
+                stSet(CARTIDS_KEY, JSON.stringify(idsB));
+            }
+
             log('addToCart: incremental reply; cart row id=' + reply.id +
                 ' sync_num=' + reply.sync_num + ' subtotal=' + subtotal +
                 ' additional_contribution_total=' + contribution +
@@ -2029,7 +2097,8 @@
 
             // The reply's "currency" is the cart's display currency, not the
             // item's, so it is deliberately not returned as cartCurrency.
-            return { ok: true, parsed: reply, libraryMin: tb.minPrice, cartCurrency: '' };
+            return { ok: true, parsed: reply, libraryMin: tb.minPrice,
+                     cartCurrency: '', drop: totalDrop };
         }
 
         // ── Unrecognised shape ──
@@ -2039,6 +2108,77 @@
             ok: false, wiped: false, parsed: reply,
             reason: 'the server reply was not in a recognised format',
         };
+    }
+
+    // ── Cart total fell during a run (v7.73) ─────────────────────────────────────
+    //
+    // Shown when a reply to req=add shows that something has left the cart since
+    // the previous release (a lower total than expected, or a missing row id).
+    // The release itself has been added; the likely cause is an item removed
+    // elsewhere, for example in another tab. The prompt is a box on the page
+    // (not confirm(), which blocks the page and may not be shown in a
+    // background tab). Resolves 'resume', 'stop' or, if the Abort button is
+    // pressed meanwhile, 'abort'.
+    function askAboutCartDrop(title, what) {
+        return new Promise(function (resolve) {
+            var discog = document.getElementById('bc-discog-warning');
+            var box = document.createElement('div');
+            box.id = 'bc-drop-prompt';
+            Object.assign(box.style, {
+                position:     'fixed',
+                bottom:       (discog ? 112 + discog.offsetHeight + 8 : 112) + 'px',
+                right:        '16px',
+                zIndex:       '999999',
+                background:   '#b9770e',
+                color:        '#fff',
+                fontFamily:   'sans-serif',
+                fontSize:     '13px',
+                padding:      '10px 16px',
+                borderRadius: '6px',
+                maxWidth:     '360px',
+                lineHeight:   '1.45',
+                boxShadow:    '0 2px 10px rgba(0,0,0,0.4)',
+            });
+
+            var msg = document.createElement('div');
+            msg.textContent = '⚠️ ' + what.charAt(0).toUpperCase() + what.slice(1) +
+                '. Adding "' + title + '" cannot cause that, so an item was probably ' +
+                'removed from the cart elsewhere, for example in another tab. "' +
+                title + '" itself has been added. Resume the run, or stop it here?';
+            box.appendChild(msg);
+
+            var timer = null;
+            function finish(answer) {
+                if (timer) clearInterval(timer);
+                if (box.parentNode) box.parentNode.removeChild(box);
+                resolve(answer);
+            }
+
+            function makeChoice(text, answer, bg, fg) {
+                var b = document.createElement('button');
+                b.textContent = text;
+                Object.assign(b.style, {
+                    marginTop:    '8px',
+                    marginRight:  '8px',
+                    padding:      '5px 12px',
+                    fontSize:     '12px',
+                    cursor:       'pointer',
+                    border:       'none',
+                    borderRadius: '4px',
+                    background:   bg,
+                    color:        fg,
+                });
+                b.addEventListener('click', function () { finish(answer); });
+                return b;
+            }
+            box.appendChild(makeChoice('Resume', 'resume', '#fff', '#7a4a05'));
+            box.appendChild(makeChoice('Stop', 'stop', '#7a4a05', '#fff'));
+
+            document.body.appendChild(box);
+            showBanner('⏸ Paused after adding "' + title + '": choose Resume or Stop.', AMBER);
+
+            timer = setInterval(function () { if (aborted) finish('abort'); }, 250);
+        });
     }
 
     // ── Empty-cart helpers ───────────────────────────────────────────────────────
@@ -2500,7 +2640,7 @@
         log('Step 5: submitting to cart at ' + tb.minPrice.toFixed(2) + '…');
         showBanner('🛒 Adding' + progressStr + ': "' + tb.title + '"…');
 
-        var result = await addToCart(tb);
+        var result = await addToCart(tb, itemIso);
 
         if (result.wiped) {
             incStat(STAT_FAILED);
@@ -2514,9 +2654,36 @@
             clearQueueState();
             hideAbortButton();
             showBanner('🚨 Queue halted at "' + tb.title + '": ' + result.reason +
-                       '. The cart may have been emptied by this release. So far: ' +
+                       '. Check the cart before continuing. So far: ' +
                        haltSummary + '.', '#c0392b');
             return;
+        }
+
+        // Something has left the cart since the previous release (a lower total
+        // than expected, or a missing row id). The release itself was added, so
+        // this is probably an item removed elsewhere (another tab): let the
+        // user decide.
+        if (result.ok && result.drop) {
+            log('CART DROP at "' + tb.title + '" (id ' + tb.itemId + '): ' + result.drop.text);
+            var decision = await askAboutCartDrop(tb.title, result.drop.text);
+            if (decision === 'abort') {
+                // abortQueue has already cleared the state and shown its banner.
+                hideAbortButton();
+                return;
+            }
+            if (decision === 'stop') {
+                incStat(STAT_ADDED);   // the release was added
+                var dropSummary = buildSummary();
+                aborted = true;
+                clearQueueState();
+                hideAbortButton();
+                log('Queue stopped by the user after a cart drop. Summary: ' + dropSummary);
+                showBanner('⛔ Queue stopped after "' + tb.title + '" (added): ' +
+                           result.drop.text + '. So far: ' + dropSummary + '.', AMBER);
+                return;
+            }
+            result.drop.accept();
+            log('Cart drop accepted by the user: the new figure is the baseline');
         }
 
         if (result.ok) {
