@@ -1,14 +1,15 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      7.21
+// @version      7.22
 // @description  Queues every digital release on a Bandcamp /music page and POSTs
 //               each directly to the Bandcamp cart API — no modal interaction
 //               except for NYP releases, where the modal is opened briefly to
 //               read absoluteMinCurrency from the Knockout viewmodel.
 //               NYP detection: freeDownloadPage != null in data-tralbum.
-//               Currency symbol is read from disp_price via a req=getcart call
-//               after each add, which always returns full cart_data.
+//               Currency symbol is read directly from the DOM price text rendered
+//               by Bandcamp's own front-end (e.g. "kr 86" → "kr", "£9.99" → "£"),
+//               which is always present and correctly localised before any API call.
 //               Already-owned releases are detected and skipped.
 // @author       You
 // @match        *://*.bandcamp.com/music
@@ -28,12 +29,12 @@
 
     const QUEUE_KEY     = 'bc_cart_queue';
     const ACTIVE_KEY    = 'bc_cart_active';
-    const ADVANCE_DELAY = 1500;   // delay after a processed release
-    const SKIP_DELAY    = 1500;   // delay after a skipped release (long enough to read banner)
+    const ADVANCE_DELAY = 1500;   // ms to wait after processing a release
+    const SKIP_DELAY    = 1500;   // ms to wait after skipping a release
 
     const path = location.pathname.replace(/\/$/, '');
 
-    function log(msg) { console.log('[BC-Cart v7.21] ' + msg); }
+    function log(msg) { console.log('[BC-Cart v7.22] ' + msg); }
     function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
 
     function waitForElement(selector, timeoutMs) {
@@ -84,7 +85,7 @@
     }
 
     // Map ISO 4217 codes to display symbols — last-resort fallback only,
-    // used when disp_price is unavailable from the cart response.
+    // when DOM price symbol extraction fails.
     var ISO_SYMBOLS = {
         USD: '$',    EUR: '€',    GBP: '£',  CAD: 'CA$', AUD: 'A$',
         JPY: '¥',   CHF: 'CHF ', SEK: 'kr ', NOK: 'kr ', DKK: 'kr '
@@ -92,6 +93,40 @@
 
     function currencyDisplay(isoCode) {
         return ISO_SYMBOLS[isoCode] || (isoCode ? isoCode + ' ' : '');
+    }
+
+    // Read the formatted price symbol directly from the Digital buy item in the DOM.
+    // Bandcamp renders the price with the correct local symbol before any API call,
+    // e.g. "kr 86" → "kr", "£9.99" → "£", "$7.00" → "$".
+    // We scan candidate elements in order of preference and extract the leading
+    // non-numeric characters from the first price-like string we find.
+    function readDomPriceSymbol(digitalItem) {
+        var candidates = [
+            digitalItem.querySelector('.buyItemExtra .buyItemNyp'),
+            digitalItem.querySelector('.buyItemExtra'),
+            digitalItem.querySelector('.price'),
+            digitalItem.querySelector('.buyItemMerchTitle'),
+            digitalItem,
+        ];
+        for (var i = 0; i < candidates.length; i++) {
+            var el = candidates[i];
+            if (!el) continue;
+            var text = el.textContent.trim();
+            // Match a leading symbol immediately before the first digit,
+            // e.g. "£9.99", "kr 86", "$7.00", "€0.50".
+            // The [\s\S]*? allows for label text before the price.
+            var m = text.match(/([^\d]+)\d/);
+            if (m) {
+                var sym = m[1].trim();
+                // Reject multi-word phrases — a real symbol is short (1–4 chars).
+                if (sym && sym.length <= 5 && !/\s{2,}/.test(sym)) {
+                    log('readDomPriceSymbol: "' + sym + '" from .' + (el.className || el.tagName));
+                    return sym;
+                }
+            }
+        }
+        log('readDomPriceSymbol: no symbol found in DOM');
+        return '';
     }
 
     function getTralbumData() {
@@ -117,9 +152,8 @@
                 else if (!isNaN(mn) && mn > 0) minPrice = mn;
             }
 
-            // tb.currency and current.price_currency are not reliably present.
-            // The definitive currency symbol is resolved in addToCart() via
-            // a req=getcart call. This is a best-effort pre-fill only.
+            // tb.currency is not reliably present; used only as a last-resort
+            // fallback for currencyDisplay() if DOM extraction also fails.
             var currency = tb.currency || current.price_currency || '';
 
             log('getTralbumData: freeDownloadPage=' + (tb.freeDownloadPage ? 'SET' : 'null') +
@@ -153,7 +187,7 @@
         log('readModalMinPrice: clicking buy button…');
         buyBtn.click();
 
-        // Poll for #userPrice to appear
+        // Poll for #userPrice to appear.
         var input = null;
         for (var i = 0; i < 40; i++) {
             await wait(100);
@@ -170,7 +204,7 @@
             var raw = ko.unwrap(vm.absoluteMinCurrency) || '';
             log('readModalMinPrice: absoluteMinCurrency = "' + raw + '"');
             // raw is e.g. "€0.50 EUR" or "£0.25 GBP" or "kr 0.50 SEK"
-            // Extract the leading currency symbol(s) before the first digit
+            // Extract the leading symbol(s) before the first digit.
             var symMatch = raw.match(/^([^\d]+)/);
             if (symMatch) displayCurrency = symMatch[1].trim();
             var numeric = raw.replace(/[^\d.]/g, '');
@@ -240,15 +274,17 @@
         });
     }
 
+    // POST req=add to the cart API. Returns { ok, parsed, libraryMin }.
+    // Currency display is handled entirely by the caller using domSymbol,
+    // which is read from the DOM before this function is called.
     async function addToCart(tb) {
-        var localId  = randomId();
         var typeCode = itemTypeCode(tb.itemType);
 
-        var addResult = await cartRequest([
+        var result = await cartRequest([
             'req=add',
             'req_id='    + encodeURIComponent(randomId()),
             'sync_num=1',
-            'local_id='  + encodeURIComponent(localId),
+            'local_id='  + encodeURIComponent(randomId()),
             'item_type=' + encodeURIComponent(typeCode),
             'item_id='   + encodeURIComponent(tb.itemId),
             'unit_price='+ encodeURIComponent(tb.minPrice.toFixed(2)),
@@ -256,50 +292,12 @@
             tb.bandId ? 'band_id=' + encodeURIComponent(tb.bandId) : '',
         ]);
 
-        if (!addResult.ok || !addResult.parsed || addResult.parsed.req !== 'add') {
+        if (!result.ok || !result.parsed || result.parsed.req !== 'add') {
             log('addToCart: add step failed');
-            return { ok: false, parsed: addResult.parsed };
+            return { ok: false, parsed: result.parsed };
         }
 
-        // The req=add response does not always include cart_data. Follow up
-        // with req=getcart, which always returns full cart_data including
-        // disp_price on each item — the authoritative formatted price string
-        // (e.g. "kr 86.00 SEK", "£9.99 GBP") from which we extract the symbol.
-        var currency      = tb.currency || '';
-        var displaySymbol = '';
-        try {
-            var cartResult = await cartRequest(['req=getcart']);
-            if (cartResult.ok && cartResult.parsed && cartResult.parsed.cart_data) {
-                var items = cartResult.parsed.cart_data.items;
-                for (var i = 0; i < items.length; i++) {
-                    if (String(items[i].item_id) === String(tb.itemId)) {
-                        currency  = items[i].currency || currency;
-                        var dp    = items[i].disp_price || '';
-                        if (dp) {
-                            var sm = dp.match(/^([^\d]+)/);
-                            if (sm) displaySymbol = sm[1].trim();
-                        }
-                        log('addToCart: from getcart — currency=' + currency +
-                            ' disp_price="' + dp + '" displaySymbol="' + displaySymbol + '"');
-                        break;
-                    }
-                }
-            }
-        } catch (e) {
-            log('addToCart: getcart failed: ' + e);
-        }
-
-        // Last resort: map the ISO code to a symbol.
-        if (!displaySymbol) displaySymbol = currencyDisplay(currency);
-        log('addToCart: final displaySymbol="' + displaySymbol + '"');
-
-        return {
-            ok:            true,
-            parsed:        addResult.parsed,
-            libraryMin:    tb.minPrice,
-            currency:      currency,
-            displaySymbol: displaySymbol,
-        };
+        return { ok: true, parsed: result.parsed, libraryMin: tb.minPrice };
     }
 
     // ── Phase 1: /music page ─────────────────────────────────────────────────────
@@ -361,7 +359,10 @@
 
         log('Step 1: waiting for script[data-tralbum]…');
         try { await waitForElement('script[data-tralbum]'); }
-        catch (_) { showBanner('⚠️ No tralbum data — skipping. (' + queue.length + ' remaining)', '#e67e22'); setTimeout(advance, SKIP_DELAY); return; }
+        catch (_) {
+            showBanner('⚠️ No tralbum data — skipping. (' + queue.length + ' remaining)', '#e67e22');
+            setTimeout(advance, SKIP_DELAY); return;
+        }
         await wait(300);
 
         log('Step 2: checking for Digital buy item…');
@@ -386,6 +387,11 @@
             setTimeout(advance, SKIP_DELAY); return;
         }
 
+        // Step 2c: read the currency symbol from the DOM price text before any
+        // API call — Bandcamp renders this correctly for every locale.
+        var domSymbol = readDomPriceSymbol(digitalItem);
+        log('Step 2c: DOM price symbol = "' + domSymbol + '"');
+
         var tb = getTralbumData();
         if (!tb || !tb.itemId || !tb.itemType) {
             log('Step 3: missing itemId or itemType');
@@ -396,13 +402,13 @@
             ' id=' + tb.itemId + ' needsModal=' + tb.needsModal +
             ' minPrice=' + tb.minPrice + ' currency=' + tb.currency);
 
-        // displayCurrency is built from the ISO code in data-tralbum if available.
-        // For non-NYP releases it is updated after the cart call returns, using
-        // the symbol extracted from disp_price via req=getcart.
-        var displayCurrency = currencyDisplay(tb.currency);
+        // displayCurrency: DOM symbol is the primary source; ISO map is the
+        // fallback in case readDomPriceSymbol found nothing.
+        var displayCurrency = domSymbol || currencyDisplay(tb.currency);
 
         // Step 4: NYP releases only — open the modal to read absoluteMinCurrency
         // from the Knockout viewmodel, then close it before any API call.
+        // The modal also provides a reliable displayCurrency for NYP releases.
         if (tb.needsModal) {
             log('Step 4: NYP release — reading library minimum from modal…');
             var modalResult = await readModalMinPrice(digitalItem);
@@ -410,7 +416,9 @@
                 showBanner('⚠️ Could not read price for "' + tb.title + '" — skipping. (' + queue.length + ' remaining)', '#e67e22');
                 setTimeout(advance, SKIP_DELAY); return;
             }
-            tb.minPrice     = modalResult.minPrice;
+            tb.minPrice = modalResult.minPrice;
+            // Prefer the modal symbol (from absoluteMinCurrency) over the DOM
+            // symbol for NYP releases, as it is the most precisely formatted.
             displayCurrency = modalResult.displayCurrency || displayCurrency;
             log('Step 4: modal minimum = ' + tb.minPrice + ' ' + displayCurrency);
         }
@@ -421,13 +429,6 @@
         var result = await addToCart(tb);
 
         if (result.ok) {
-            // For non-NYP releases, use the symbol extracted from disp_price
-            // in the getcart response — correct for every currency Bandcamp
-            // supports, including those like SEK where the symbol differs from
-            // the ISO code.
-            if (!tb.needsModal && result.displaySymbol) {
-                displayCurrency = result.displaySymbol;
-            }
             showBanner('✅ Added "' + tb.title + '" at ' + displayCurrency +
                        result.libraryMin.toFixed(2) + ' (' + queue.length + ' left)', '#27ae60');
         } else {
