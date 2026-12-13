@@ -1,12 +1,12 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      7.78
+// @version      7.79
 // @description  Queues every digital release on a Bandcamp /music page and POSTs
-//               each directly to the Bandcamp cart API — no modal interaction
-//               except for NYP releases, where the modal is opened briefly to
-//               read absoluteMinCurrency from the Knockout viewmodel, and is
-//               then closed again (see closeBuyModal).
+//               each directly to the Bandcamp cart API. The buy dialog is never
+//               opened: the minimum for a name-your-price release is read from
+//               the page data, the same way the dialog itself gets it (see
+//               getNypMinPrice).
 //               The digital item is the li.buyItem with class "digital" (see
 //               findDigitalItem). Merch packages (class "package", buttons
 //               "order_package_link") are never taken for it, even when their
@@ -17,9 +17,9 @@
 //                   digital item
 //               Fixed-price (and "or more") releases are priced from the figure
 //               shown beside the "Buy Digital Album" button, then from
-//               minimum_price, then from minimum_price_nonzero in data-tralbum,
-//               without opening the modal. If no price can be determined for a
-//               non-NYP release, the modal is used as a safety net.
+//               minimum_price, then from minimum_price_nonzero in data-tralbum.
+//               If no price can be determined for a non-NYP release, it is
+//               counted as failed and skipped.
 //               Free e-mail downloads (no .buyItemExtra and a "Free Download"
 //               button) are skipped: they are not sold through the cart, and
 //               data-tralbum misreports them as fixed-price.
@@ -309,6 +309,20 @@
 //               this was worked out has been removed. If the item's currency is
 //               the cart's, a cart total that rises by more than the discounted
 //               price is reported in the banner.
+//               v7.79: the buy dialog is no longer opened at all. The minimum of
+//               a name-your-price release (the minimum for adding it to the
+//               library) now comes from the page data, as it does for the
+//               dialog itself: the seller's entry in CurrencyData.info (the
+//               seller is found through item_sellers in #pagedata and
+//               TralbumData.current.selling_band_id), using medium_min_price for
+//               an album and small_min_price for a track (see getNypMinPrice).
+//               readModalMinPrice, closeBuyModal and their helpers are removed.
+//               If the page data lacks the figure, the release is counted as
+//               failed. A non-NYP release whose price cannot be determined is
+//               also skipped, rather than priced at the name-your-price minimum.
+//               Renamed: needsModal is now isNYP, and modalIso is now floorIso.
+//               The IP_COUNTRY_CODE setting is gone: the discount check and the
+//               discounted add work without a country code.
 // @author       You
 // @match        *://*.bandcamp.com/music
 // @match        *://*.bandcamp.com/album/*
@@ -357,10 +371,6 @@
     // check failed). true: add it at the full price. false: count it as failed
     // and add nothing. (v7.77)
     const ADD_AT_FULL_PRICE_IF_CODE_FAILS = true;
-
-    // Your country, as Bandcamp's own pages send it: "country_code" in the code
-    // check and "ip_country_code" in a discounted add. '' leaves it out. (v7.78)
-    const IP_COUNTRY_CODE = 'IM';
 
     const STAT_ADDED     = 'bc_stat_added';
     const STAT_OWNED     = 'bc_stat_owned';
@@ -567,7 +577,7 @@
     // ── Logging ──────────────────────────────────────────────────────────────────
 
     function log(msg) {
-        console.log('[BC-Cart v7.78] ' + msg);
+        console.log('[BC-Cart v7.79] ' + msg);
         // Remember why the in-place side-cart update failed (shown after a
         // fallback reload).
         var m = /^(?:updateSideCartInPlace: |refreshSideCart: the in-place update threw: )(.*)$/.exec(msg);
@@ -826,13 +836,14 @@
 
     // The ISO code of the currency in which the item is priced. Bandcamp's
     // side-cart row template needs it (CurrencyData.info is keyed by it).
-    // Sources, in order: the code in the modal's price text ("€0.50 EUR"), the
-    // bare code in the price block (domIso), data-tralbum, the page's
+    // Sources, in order: floorIso, the seller's currency code read together
+    // with a name-your-price minimum (getNypMinPrice; '' for other releases),
+    // the bare code in the price block (domIso), data-tralbum, the page's
     // TralbumData, and finally a symbol that matches exactly one entry of
     // CurrencyData — or, when the symbol is shared by several currencies (as
     // "$" is), the cart reply's own currency if it is one of them.
     // Returns '' when none is usable.
-    function resolveItemIso(tb, modalIso, symbol, domIso, cartCurrency) {
+    function resolveItemIso(tb, floorIso, symbol, domIso, cartCurrency) {
         var W    = pageWin();
         var info = W.CurrencyData && W.CurrencyData.info;
         if (!info) {
@@ -841,7 +852,7 @@
         }
         var td = W.TralbumData;
         var candidates = [
-            modalIso,
+            floorIso,
             domIso,
             tb.currency,
             td && td.currency,
@@ -1779,8 +1790,9 @@
     //   1. freeDownloadPage != null           — NYP with a free-download route
     //   2. "name your price" in any           — NYP with a zero floor but no
     //      .buyItemExtra of the digital item    free-download page; the true
-    //                                           floor (e.g. £0.50) is only
-    //                                           available from the modal
+    //                                           floor (e.g. £0.50) is not in
+    //                                           data-tralbum: it is read from
+    //                                           the page data (getNypMinPrice)
     //
     // "or more" releases (a listed price with the words "or more" beside it)
     // are NOT treated as NYP: the listed price is what is wanted, not the
@@ -1795,8 +1807,8 @@
     // minimum_price, then minimum_price_nonzero. minimum_price_nonzero is
     // unreliable: on "or more" releases it was seen at a tenth of the listed
     // price (9 for 90 NOK, 7 for 70 NOK) or otherwise wrong (7 for €9.90,
-    // where minimum_price was 9.9). If none yields a positive price, the modal
-    // is used as a safety net rather than submitting £0.00.
+    // where minimum_price was 9.9). If none yields a positive price, the
+    // release is skipped (and counted as failed) rather than submitting £0.00.
 
     // The price shown beside the "Buy Digital Album" button, e.g. "90" or
     // "€9.90". Returns 0 when no number is shown (name-your-price releases
@@ -1842,8 +1854,9 @@
 
             var isNYP = hasFreeDlPage || nypText;
 
+            // For an NYP release minPrice stays 0 here; processPage fills it in
+            // from getNypMinPrice.
             var minPrice = 0;
-            var needsModal = isNYP;
             if (!isNYP) {
                 // Order of preference: the price shown on the page, then
                 // minimum_price, then minimum_price_nonzero. The last is
@@ -1860,8 +1873,7 @@
                     ' [page=' + domPrice + ' minimum_price=' + mn +
                     ' minimum_price_nonzero=' + mnz + ']');
                 if (minPrice === 0) {
-                    needsModal = true;
-                    log('getTralbumData: non-NYP release with no determinable price — falling back to modal');
+                    log('getTralbumData: non-NYP release with no determinable price');
                 }
             }
 
@@ -1876,7 +1888,7 @@
                 ' buyItemExtra=' + JSON.stringify(extraTexts) +
                 ' nameYourPriceText=' + nypText +
                 ' currency=' + currency +
-                ' → isNYP=' + isNYP + ' needsModal=' + needsModal +
+                ' → isNYP=' + isNYP +
                 ' minPrice=' + minPrice);
 
             return {
@@ -1884,7 +1896,7 @@
                 itemId:     current.id,
                 bandId:     tb.band_id || null,
                 minPrice:   minPrice,
-                needsModal: needsModal,
+                isNYP:      isNYP,
                 currency:   currency,
                 title:      current.title || '(unknown)',
                 // Used only to build the side-cart row (updateSideCartInPlace).
@@ -1898,188 +1910,66 @@
         }
     }
 
-    // ── Closing the buy dialog ───────────────────────────────────────────────────
+    // ── Name-your-price minimum, from the page data (v7.79) ──────────────────────
     //
-    // The buy dialog is a jQuery UI dialog (root: div.ui-dialog.nu-dialog; its
-    // close control is a.ui-dialog-titlebar-close). Because Bandcamp may change
-    // the markup, several methods are tried in turn, each followed by a check
-    // that the price field has gone:
-    //   1. a close control found inside the dialog (the jQuery UI titlebar
-    //      control first, then other known selectors, then anything labelled
-    //      "close"/"cancel" or showing ×);
-    //   2. the Escape key;
-    //   3. a click on the dialog's overlay;
-    //   4. last resort: hiding the dialog.
-    // Which method worked is logged. If 1–3 all fail, the dialog's HTML is
-    // logged as well.
+    // The buy dialog gets its minimum (absoluteMinCurrency, i.e. the minimum for
+    // adding the release to the library) from the seller's currency entry in
+    // CurrencyData.info: medium_min_price for an album, small_min_price
+    // otherwise. The seller comes from #pagedata's blob (item_sellers), keyed by
+    // TralbumData.current.selling_band_id. The same data is read here, so the
+    // dialog is never opened. Returns { minPrice, displayCurrency, iso } or null
+    // (the reason is logged).
 
-    function isShown(el) {
-        if (!el || !el.isConnected) return false;
-        if (!el.getClientRects().length) return false;
-        var s = getComputedStyle(el);
-        return s.visibility !== 'hidden' && s.display !== 'none';
-    }
-
-    // The outermost fixed-position / role=dialog ancestor of the price field,
-    // never going up into the part of the page that holds the buy item. If no
-    // such ancestor exists, the outermost ancestor below that point is used.
-    function findModalRoot(input, digitalItem) {
-        var best = null, top = null;
-        for (var n = input.parentElement;
-             n && n !== document.body && n !== document.documentElement;
-             n = n.parentElement) {
-            if (digitalItem && n.contains(digitalItem)) break;
-            top = n;
-            if (getComputedStyle(n).position === 'fixed' ||
-                n.getAttribute('role') === 'dialog' ||
-                n.getAttribute('aria-modal') === 'true') {
-                best = n;
-            }
-        }
-        return best || top;
-    }
-
-    function findCloseControl(root) {
-        // The dialog's own jQuery UI close control, scoped to this dialog.
-        if (root) {
-            var titlebarClose = root.querySelector('.ui-dialog-titlebar-close');
-            if (titlebarClose && isShown(titlebarClose)) return titlebarClose;
-        }
-        var known = [
-            '.lightbox-closer', '[data-bind*="closeOverlay"]', '.close-overlay',
-            '.lightbox-parent .close', '.lightbox-content .close',
-            'a[href="#close"]', '.overlay-closer',
-        ];
-        for (var i = 0; i < known.length; i++) {
-            var k = Array.from(document.querySelectorAll(known[i])).find(isShown);
-            if (k) return k;
-        }
-        if (!root) return null;
-        var bySelector = Array.from(root.querySelectorAll(
-            '[aria-label*="close" i], [title*="close" i], [class*="close" i], ' +
-            '[id*="close" i], [data-bind*="close" i], [data-bind*="cancel" i]'));
-        var byText = Array.from(root.querySelectorAll('a, button, span, div')).filter(function (e) {
-            return !e.children.length &&
-                   /^(×|✕|✖|x|close|cancel)$/i.test(e.textContent.trim());
-        });
-        return bySelector.concat(byText).find(isShown) || null;
-    }
-
-    async function closeBuyModal(input, digitalItem) {
-        var root = findModalRoot(input, digitalItem);
-        log('closeBuyModal: dialog root = ' + (root
-            ? '<' + root.tagName.toLowerCase() + ' id="' + root.id +
-              '" class="' + root.className + '">'
-            : '(not found)'));
-
-        function gone() { return !isShown(input); }
-
-        // 1. A close control.
-        var control = findCloseControl(root);
-        if (control) {
-            log('closeBuyModal: clicking <' + control.tagName.toLowerCase() +
-                ' class="' + control.className + '">');
-            control.click();
-            await wait(400);
-            if (gone()) { log('closeBuyModal: closed by the close control'); return; }
-        } else {
-            log('closeBuyModal: no close control found');
-        }
-
-        // 2. The Escape key.
-        [input, document, window].forEach(function (target) {
-            ['keydown', 'keyup'].forEach(function (type) {
-                target.dispatchEvent(new KeyboardEvent(type, {
-                    key: 'Escape', code: 'Escape', keyCode: 27, which: 27,
-                    bubbles: true, cancelable: true,
-                }));
-            });
-        });
-        await wait(400);
-        if (gone()) { log('closeBuyModal: closed by the Escape key'); return; }
-
-        // 3. The overlay.
-        var overlay = document.querySelector('.lightbox-bg') ||
-                      document.querySelector('.lightbox-parent') ||
-                      root;
-        if (overlay) {
-            overlay.click();
-            await wait(400);
-            if (gone()) { log('closeBuyModal: closed by clicking the overlay'); return; }
-        }
-
-        // 4. Last resort: hide it.
-        log('closeBuyModal: methods 1–3 failed; dialog HTML: ' +
-            (root ? root.outerHTML.replace(/\s+/g, ' ').substring(0, 1500) : '(no root)'));
-        if (root) root.style.setProperty('display', 'none', 'important');
-        if (overlay && overlay !== root) overlay.style.setProperty('display', 'none', 'important');
-        document.body.style.overflow = '';
-        log('closeBuyModal: dialog hidden (still open for the page; reload to reset it)');
-    }
-
-    // ── Modal min-price reader (NYP only) ────────────────────────────────────────
-
-    async function readModalMinPrice(digitalItem) {
-        var buyBtn = digitalItem.querySelector('button');
-        if (!buyBtn) { log('readModalMinPrice: no buy button'); return null; }
-
-        log('readModalMinPrice: clicking buy button…');
-        buyBtn.click();
-
-        var input = null;
-        for (var i = 0; i < 40; i++) {
-            await wait(100);
-            input = document.querySelector('#userPrice');
-            if (input) break;
-        }
-        if (!input) { log('readModalMinPrice: #userPrice never appeared'); return null; }
-        await wait(200);
-
-        var minPrice = 0;
-        var displayCurrency = '';
-        var iso = '';
+    function getNypMinPrice(tb) {
         try {
-            var vm  = ko.dataFor(input);
-            var raw = ko.unwrap(vm.absoluteMinCurrency) || '';
-            log('readModalMinPrice: absoluteMinCurrency = "' + raw + '"');
-            var symMatch = raw.match(/^([^\d]+)/);
-            if (symMatch) displayCurrency = symMatch[1].trim();
-            // The text ends with the ISO code, e.g. "€0.50 EUR".
-            var isoMatch = raw.match(/\b([A-Z]{3})\s*$/);
-            if (isoMatch) iso = isoMatch[1];
-            minPrice = parseFloat(raw.replace(/[^\d.]/g, '')) || 0;
-            log('readModalMinPrice: minPrice=' + minPrice +
-                ' displayCurrency="' + displayCurrency + '" iso="' + iso + '"');
+            var W      = pageWin();
+            var el     = document.getElementById('pagedata');
+            var blob   = el && JSON.parse(el.getAttribute('data-blob'));
+            var cur    = W.TralbumData && W.TralbumData.current;
+            var seller = blob && blob.item_sellers && cur && blob.item_sellers[cur.selling_band_id];
+            var iso    = seller && String(seller.currency || '').toUpperCase();
+            var info   = iso && W.CurrencyData && W.CurrencyData.info && W.CurrencyData.info[iso];
+            if (!info) {
+                log('getNypMinPrice: seller or currency data not found (pagedata blob: ' + !!blob +
+                    ', seller: ' + !!seller + ', currency: ' + (iso || '?') + ')');
+                return null;
+            }
+            var type = String(tb.itemType || cur.type || '').toLowerCase();
+            var min  = Number(type === 'album' ? info.medium_min_price : info.small_min_price);
+            if (!(min > 0)) {
+                log('getNypMinPrice: no positive minimum for ' + iso + ' (' + type + ')');
+                return null;
+            }
+            log('getNypMinPrice: ' + min + ' ' + iso + ' (' +
+                (type === 'album' ? 'medium' : 'small') + '_min_price)');
+            return { minPrice: min, displayCurrency: info.prefix || '', iso: iso };
         } catch (e) {
-            log('readModalMinPrice: ko.dataFor failed: ' + e);
+            log('getNypMinPrice failed: ' + e);
+            return null;
         }
-
-        await wait(100);
-        await closeBuyModal(input, digitalItem);
-
-        return { minPrice: minPrice, displayCurrency: displayCurrency, iso: iso };
     }
 
     // ── Discount codes: Bandcamp's own code check (v7.78) ────────────────────────
     //
     // The buy dialog checks a code with
     //
-    //   POST /lookup_discount_cb   item=<type letter><item id>&code=<code>&country_code=<country>
+    //   POST /lookup_discount_cb   item=<type letter><item id>&code=<code>
     //
     // and the reply was observed as
     //   {ok: true, discount_id: 3066283702, discount_type: 'c', price: 2.09, pinned: false}
     // (price = the discounted price, in the item's currency). Its "Add to cart"
     // then sends the usual req=add with unit_price set to that price and
     // discount_id / discount_type filled in (see addToCart). No dialog is
-    // needed: lookupDiscount asks the same question, and the add follows.
+    // needed: lookupDiscount asks the same question, and the add follows. (The
+    // dialog also sends the buyer's country code; the check and the add work
+    // without it.)
 
     // Asks Bandcamp whether one code is valid for this release. Resolves
     // { id, type, price, code }, or null if it is refused or the check fails.
     function lookupDiscount(tb, code) {
         return new Promise(function (resolve) {
             var body = 'item=' + encodeURIComponent(itemTypeCode(tb.itemType) + tb.itemId) +
-                       '&code=' + encodeURIComponent(code) +
-                       (IP_COUNTRY_CODE ? '&country_code=' + encodeURIComponent(IP_COUNTRY_CODE) : '');
+                       '&code=' + encodeURIComponent(code);
             log('discount: POST /lookup_discount_cb: ' + body);
             GM_xmlhttpRequest({
                 method:  'POST',
@@ -2219,10 +2109,9 @@
 
     // addToCart validates the server's reply. "disc" (v7.78) is an accepted
     // discount ({ id, type, … } from lookupDiscount) or absent; it adds
-    // discount_id, discount_type and ip_country_code to the request, as the
-    // buy dialog's own request has them, and tb.minPrice must then already be
-    // the discounted price (see processPage). Bandcamp answers req=add in two
-    // shapes:
+    // discount_id and discount_type to the request, as the buy dialog's own
+    // request has them, and tb.minPrice must then already be the discounted
+    // price (see processPage). Bandcamp answers req=add in two shapes:
     //
     //   A. Full-cart reply ("resync":true, cart_data{state,sync_num,items[…]}).
     //      Checked as follows:
@@ -2263,7 +2152,6 @@
             disc ? 'discount_id='   + encodeURIComponent(disc.id)   : '',
             disc ? 'discount_type=' + encodeURIComponent(disc.type) : '',
             tb.bandId ? 'band_id=' + encodeURIComponent(tb.bandId) : '',
-            (disc && IP_COUNTRY_CODE) ? 'ip_country_code=' + encodeURIComponent(IP_COUNTRY_CODE) : '',
         ]);
 
         if (!result.ok || !result.parsed || result.parsed.req !== 'add') {
@@ -2893,31 +2781,45 @@
             return;
         }
         log('Step 3: title="' + tb.title + '" type=' + tb.itemType +
-            ' id=' + tb.itemId + ' needsModal=' + tb.needsModal +
+            ' id=' + tb.itemId + ' isNYP=' + tb.isNYP +
             ' minPrice=' + tb.minPrice + ' currency=' + tb.currency);
 
         var displayCurrency = domSymbol || symbolFromIso(tb.currency);
-        var modalIso = '';
 
-        if (tb.needsModal) {
-            log('Step 4: reading library minimum from modal…');
-            var modalResult = await readModalMinPrice(digitalItem);
-            if (!modalResult || modalResult.minPrice === 0) {
+        // The seller's currency code, known only for a name-your-price release
+        // (it comes with the minimum: see getNypMinPrice).
+        var floorIso = '';
+
+        if (tb.isNYP) {
+            // Name-your-price: the minimum for adding the release to the
+            // library is read from the page data. No dialog is opened.
+            log('Step 4: reading the library minimum from the page data…');
+            var floor = getNypMinPrice(tb);
+            if (!floor) {
                 incStat(STAT_FAILED);
                 showBanner('⚠️ Could not read price for "' + tb.title +
                            '" — skipping.', '#e67e22');
                 if (advance) setTimeout(advance, getDelay());
                 return;
             }
-            tb.minPrice     = modalResult.minPrice;
-            displayCurrency = modalResult.displayCurrency || displayCurrency;
-            modalIso        = modalResult.iso || '';
-            log('Step 4: modal minimum = ' + tb.minPrice + ' ' + displayCurrency);
+            tb.minPrice     = floor.minPrice;
+            displayCurrency = floor.displayCurrency || displayCurrency;
+            floorIso        = floor.iso;
+            log('Step 4: minimum = ' + tb.minPrice + ' ' + (floorIso || displayCurrency));
+        } else if (!(tb.minPrice > 0)) {
+            // A fixed-price release whose price could not be determined is
+            // skipped, never priced at a guess.
+            incStat(STAT_FAILED);
+            log('Step 4: no price could be determined for a fixed-price release');
+            showBanner('⚠️ Could not read price for "' + tb.title +
+                       '" — skipping.', '#e67e22');
+            if (advance) setTimeout(advance, getDelay());
+            return;
         }
 
         var itemIso = String(
-            resolveItemIso(tb, modalIso, displayCurrency, readDomIso(digitalItem), '') ||
-            modalIso || readDomIso(digitalItem) ||
+            resolveItemIso(tb, floorIso, displayCurrency, readDomIso(digitalItem), '') ||
+            floorIso || readDomIso(digitalItem) ||
             (/^[A-Z]{3}$/.test(tb.currency || '') ? tb.currency : '') || ''
         ).toUpperCase();
 
@@ -3067,7 +2969,7 @@
             lastAdd = {
                 tb:     addTb,
                 result: result,
-                iso:    resolveItemIso(addTb, modalIso || result.cartCurrency, displayCurrency,
+                iso:    resolveItemIso(addTb, floorIso || result.cartCurrency, displayCurrency,
                                        readDomIso(digitalItem),
                                        result.parsed && result.parsed.currency),
             };
