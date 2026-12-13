@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      7.67
+// @version      7.68
 // @description  Queues every digital release on a Bandcamp /music page and POSTs
 //               each directly to the Bandcamp cart API — no modal interaction
 //               except for NYP releases, where the modal is opened briefly to
@@ -75,7 +75,7 @@
 //               for the reload) and the status line are carried over to the
 //               reloaded page.
 //               An "Empty cart" <a> element with classes buttonLink notSkinnable
-//               is injected into #sidecarFooter above the checkout button.
+//               is injected into #sidecartFooter above the checkout button.
 //               Using an <a> (same element type as #sidecartCheckout) ensures
 //               Bandcamp's CSS rules apply correctly. No confirmation prompt.
 //               Page reloads after emptying.
@@ -188,6 +188,18 @@
 //               artist may have customised. The grey (#999) is applied only
 //               while a link is disabled (for example, while its grid is still
 //               loading); setActionState removes it again on activation.
+//               v7.68: fixed releases whose grid address and page address
+//               differ in host. A label's grid can list a release under the
+//               artist's custom domain (observed: https://fingerwolf.com/album/…
+//               in the Woodford Halse grid), which Bandcamp redirects to the
+//               artist's bandcamp.com address. The literal string comparisons
+//               then failed, so (1) the hand-off check reported a false
+//               interruption, (2) the page claimed that it was not in the
+//               grid, and (3) the queue was never shifted, which would have
+//               made the run revisit the same page. Releases are now compared
+//               with sameRelease / findRelease: same path, and the same host or
+//               exactly one custom (non-bandcamp.com) host. The queue itself
+//               still holds the grid's own addresses.
 // @author       You
 // @match        *://*.bandcamp.com/music
 // @match        *://*.bandcamp.com/album/*
@@ -288,7 +300,7 @@
     // ── Logging ──────────────────────────────────────────────────────────────────
 
     function log(msg) {
-        console.log('[BC-Cart v7.67] ' + msg);
+        console.log('[BC-Cart v7.68] ' + msg);
         // Remember why the in-place side-cart update failed (shown after a
         // fallback reload).
         var m = /^(?:updateSideCartInPlace: |refreshSideCart: the in-place update threw: )(.*)$/.exec(msg);
@@ -743,6 +755,59 @@
         } catch (_) { return href; }
     }
 
+    // ── Comparing releases by address (v7.68) ────────────────────────────────────
+    //
+    // The same release can have two addresses. A label's grid lists a release
+    // under the artist's custom domain when the artist has one (observed:
+    // https://fingerwolf.com/album/wf-61-mechanical-man-land), and Bandcamp
+    // redirects that to the artist's bandcamp.com address
+    // (https://fingerwolf.bandcamp.com/album/wf-61-mechanical-man-land), which
+    // is where the page is actually loaded. Comparing the strings therefore
+    // fails. Two addresses are taken to be the same release when their paths
+    // are equal and either their hosts are equal or exactly one of the hosts is
+    // a custom (non-bandcamp.com) domain. Two different bandcamp.com
+    // subdomains with the same path are different releases.
+
+    function isBandcampHost(host) {
+        return /(^|\.)bandcamp\.com$/i.test(host);
+    }
+
+    function sameRelease(a, b) {
+        var ua, ub;
+        try {
+            ua = new URL(a, location.origin);
+            ub = new URL(b, location.origin);
+        } catch (_) { return a === b; }
+        var pa = ua.pathname.replace(/\/$/, '');
+        var pb = ub.pathname.replace(/\/$/, '');
+        if (pa !== pb) return false;
+        if (ua.host.toLowerCase() === ub.host.toLowerCase()) return true;
+        return isBandcampHost(ua.host) !== isBandcampHost(ub.host);
+    }
+
+    // The index of url in urls, or -1. An exact match wins; otherwise a unique
+    // host-insensitive match (see sameRelease) is accepted. If several entries
+    // would match, the result is -1 rather than a guess.
+    function findRelease(urls, url) {
+        if (!urls || !urls.length) return -1;
+        var exact = urls.indexOf(url);
+        if (exact >= 0) return exact;
+        var hits = [];
+        for (var i = 0; i < urls.length; i++) {
+            if (sameRelease(urls[i], url)) hits.push(i);
+        }
+        if (hits.length === 1) {
+            log('findRelease: matched "' + url + '" with "' + urls[hits[0]] +
+                '" (same path, different host)');
+            return hits[0];
+        }
+        if (hits.length > 1) {
+            log('findRelease: "' + url + '" matches ' + hits.length +
+                ' entries by path; ambiguous, so treated as not found');
+        }
+        return -1;
+    }
+
     function randomId() {
         return Math.random().toString(36).substring(2, 10) +
                Math.random().toString(36).substring(2, 10);
@@ -1084,6 +1149,10 @@
     // callback(urls, origin, titles): urls is the ordered list of release URLs,
     // titles maps URL → release title (best effort; may lack entries). On
     // failure the callback receives (null, null, {}).
+    //
+    // The URLs are kept exactly as the grid gives them. A release by another
+    // artist may be listed under that artist's custom domain; such entries are
+    // matched against the page with findRelease, not with indexOf.
 
     function firstTextOf(el) {
         if (!el) return '';
@@ -1160,10 +1229,10 @@
     // Cached, de-duplicated access to the grids. The cache lives in script
     // storage (shared across Bandcamp subdomains and tabs) as one entry per
     // /music URL, each reused for GRID_TTL_MS; at most GRID_MAX_ENTRIES are
-    // kept. A cached grid that does not contain mustContain (a normalised URL)
-    // is refetched, unless it was fetched within the last 15 seconds.
-    // Concurrent callers for the same grid share one request; requests for
-    // different grids proceed independently.
+    // kept. A cached grid that does not contain mustContain (a normalised URL;
+    // compared with findRelease) is refetched, unless it was fetched within the
+    // last 15 seconds. Concurrent callers for the same grid share one request;
+    // requests for different grids proceed independently.
     var gridPending = {};
 
     function readGridCache() {
@@ -1178,7 +1247,7 @@
         if (hit && Array.isArray(hit.urls) && hit.urls.length &&
             Date.now() - hit.time < GRID_TTL_MS &&
             (Date.now() - hit.time < 15000 || !mustContain ||
-             hit.urls.indexOf(mustContain) >= 0)) {
+             findRelease(hit.urls, mustContain) >= 0)) {
             log('loadGrid: using cached grid ' + musicUrl + ' (' + hit.urls.length +
                 ' releases, ' + Math.round((Date.now() - hit.time) / 1000) + ' s old)');
             callback(hit.urls, new URL(musicUrl).origin, hit.titles || {});
@@ -2056,7 +2125,7 @@
                     log('injectNavButtons: grid unavailable');
                     return;
                 }
-                var idx = urls.indexOf(here);
+                var idx = findRelease(urls, here);
                 if (idx < 0) {
                     var t2 = 'This release is not in the grid at ' + musicUrl +
                              ' (' + urls.length + ' releases).';
@@ -2334,6 +2403,10 @@
     // before it handed on (for example with Back). Then the user is asked
     // whether to resume if releases are still queued; if none are, the stale
     // state is discarded and nothing is started.
+    //
+    // "Names this page" is decided by sameRelease, not by string equality: a
+    // release listed under the artist's custom domain is loaded from the
+    // artist's bandcamp.com address after the redirect (see sameRelease).
 
     if (stGet(ACTIVE_KEY, '') === '1') {
 
@@ -2341,7 +2414,11 @@
         var expectedNext = stGet(NEXT_KEY, '');
 
         // A genuine hand-off always sets NEXT_KEY to the page being opened.
-        if (expectedNext && normaliseUrl(expectedNext) === currentUrl) {
+        if (expectedNext && sameRelease(expectedNext, currentUrl)) {
+            if (normaliseUrl(expectedNext) !== currentUrl) {
+                log('Hand-off accepted: "' + expectedNext + '" was redirected to "' +
+                    currentUrl + '"');
+            }
             stDel(NEXT_KEY);
             runQueueMode();
             return;
@@ -2388,7 +2465,10 @@
         var queue;
         try { queue = JSON.parse(stGet(QUEUE_KEY, '[]')); } catch (_) { queue = []; }
 
-        if (queue.length && queue[0] === normaliseUrl(location.href)) queue.shift();
+        // This page is the head of the queue (compared with sameRelease, so
+        // that a custom-domain entry is also removed; otherwise the run would
+        // be sent back to this same page).
+        if (queue.length && sameRelease(queue[0], location.href)) queue.shift();
         stSet(QUEUE_KEY, JSON.stringify(queue));
 
         showAbortButton();
@@ -2457,6 +2537,9 @@
     //   - Colours (v7.67): an active link carries no colour of its own, so it
     //     shows the page's own link colour (which the artist may have changed).
     //     Only a disabled link is given grey.
+    //   - The position of this release in a grid is found with findRelease
+    //     (v7.68), so that a grid entry under the artist's custom domain is
+    //     recognised.
 
     waitForElement('li.buyItem').then(function () {
         var digitalItem = findDigitalItem();
@@ -2623,7 +2706,7 @@
                 if (started) return;   // the user chose "just this" before the grid arrived
 
                 s.urls = allUrls || [];
-                var idx = s.urls.indexOf(here);
+                var idx = findRelease(s.urls, here);
 
                 if (idx < 0) {
                     var reason = describeSingleReason(s.urls, s.url);
@@ -2706,7 +2789,7 @@
 
             var currentUrl = normaliseUrl(location.href);
             var idx = (!single && allUrls && allUrls.length)
-                ? allUrls.indexOf(currentUrl) : -1;
+                ? findRelease(allUrls, currentUrl) : -1;
             log('Phase 2b begin: single=' + single +
                 (source ? ' grid=' + source.kind + ' "' + source.name + '"' : '') +
                 ' currentUrl=' + currentUrl +
