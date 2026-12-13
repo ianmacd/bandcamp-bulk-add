@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      4.9
+// @version      5.0
 // @description  Queues every digital release on a Bandcamp /music page and adds
 //               each to the cart at the correct minimum price.
 //               Requires AdGuard Popup Blocker to be disabled for bandcamp.com.
@@ -25,7 +25,7 @@
 
     const path = location.pathname.replace(/\/$/, '');
 
-    function log(msg) { console.log('[BC-Cart] ' + msg); }
+    function log(msg) { console.log('[BC-Cart v5.0] ' + msg); }
     function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
 
     function waitForElement(selector, timeoutMs) {
@@ -42,58 +42,28 @@
         });
     }
 
-    // Wait for #userPrice to exist AND have settled (i.e. re-query after       // ← KEY FIX
-    // Knockout has finished rendering the modal). Returns a fresh reference.   // ← KEY FIX
-    function waitForPriceInputReady(timeoutMs) {                                // ← KEY FIX
-        timeoutMs = timeoutMs || 8000;
-        return new Promise(function (resolve, reject) {
-            // Poll every 100ms for up to timeoutMs.                            // ← KEY FIX
-            // We do not cache — every check re-queries the DOM so we always    // ← KEY FIX
-            // get a live element reference, never a stale one.                 // ← KEY FIX
-            var elapsed = 0;
-            var interval = setInterval(function () {
-                var el = document.querySelector('#userPrice');
-                if (el) {
-                    clearInterval(interval);
-                    log('Step 6b: #userPrice ready, value="' + el.value + '"');
-                    resolve(el);
-                    return;
-                }
-                elapsed += 100;
-                if (elapsed >= timeoutMs) {
-                    clearInterval(interval);
-                    reject(new Error('Timeout: #userPrice not found'));
-                }
-            }, 100);
-        });
-    }
-
     // Wait for #downloadButtons_download to become visible.
-    // Observes document.body broadly so it catches DOM replacement as well
-    // as simple style mutations.
+    // validate_display_price() sets its display style when the price is valid.
     function waitForCheckoutVisible(timeoutMs) {
         timeoutMs = timeoutMs || 8000;
         return new Promise(function (resolve, reject) {
-            function check() {
-                var c = document.querySelector('#downloadButtons_download');
-                if (c && c.style.display !== 'none') return c;
-                return null;
-            }
-            var already = check();
-            if (already) { resolve(already); return; }
-
+            function getContainer() { return document.querySelector('#downloadButtons_download'); }
+            var c = getContainer();
+            if (!c) { reject(new Error('No #downloadButtons_download')); return; }
+            log('Step 8: container found, display="' + c.style.display + '"');
+            if (c.style.display !== 'none') { log('Step 8: already visible.'); resolve(c); return; }
             var obs = new MutationObserver(function () {
-                var c = check();
-                if (c) {
-                    log('Step 8: container visible, display="' + c.style.display + '"');
-                    obs.disconnect();
-                    resolve(c);
+                var c = getContainer();
+                if (!c) { obs.disconnect(); reject(new Error('Container left DOM — modal was closed')); return; }
+                if (c.style.display !== 'none') {
+                    log('Step 8: now visible, display="' + c.style.display + '"');
+                    obs.disconnect(); resolve(c);
                 }
             });
             obs.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['style'] });
             setTimeout(function () {
                 obs.disconnect();
-                var c = document.querySelector('#downloadButtons_download');
+                var c = getContainer();
                 log('Step 8 TIMEOUT. display="' + (c ? c.style.display : 'NOT IN DOM') + '"');
                 if (c) log('innerHTML: ' + c.innerHTML);
                 reject(new Error('Timeout'));
@@ -120,22 +90,25 @@
         log(msg);
     }
 
-    // Set the Knockout-controlled #userPrice input.
-    // Takes a freshly-queried element — never a cached reference.             // ← KEY FIX
+    // Set the Knockout-controlled #userPrice input and trigger validation.
+    //
+    // KEY INSIGHT: validate_display_price() is bound to the 'change' event.    // ← KEY FIX
+    // Dispatching 'change' programmatically DOES fire the handler.             // ← KEY FIX
+    // Calling blur() ALSO fires 'change' — but it CLOSES the modal too.        // ← KEY FIX
+    // The fix: dispatch 'change' directly. No blur(). Modal stays open.        // ← KEY FIX
+    //                                                                           // ← KEY FIX
+    // Confirmed from logs: blur() at line 781 of file 2380afcefb46 was the     // ← KEY FIX
+    // last action before the script hung — modal closed, container gone.       // ← KEY FIX
     function setPriceInput(el, value) {
         log('Setting #userPrice to "' + value + '" (was "' + el.value + '")');
-        el.focus();
         el.value = '';
         el.dispatchEvent(new Event('input',  { bubbles: true }));
-        el.dispatchEvent(new Event('change', { bubbles: true }));
         el.value = value;
         el.dispatchEvent(new Event('input',  { bubbles: true }));
-        el.dispatchEvent(new Event('change', { bubbles: true }));
-        // Tab keeps focus inside the modal while triggering Knockout's
-        // change handler (validate_display_price).
-        el.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, cancelable: true, key: 'Tab', code: 'Tab', keyCode: 9 }));
-        el.dispatchEvent(new KeyboardEvent('keyup',   { bubbles: true, cancelable: true, key: 'Tab', code: 'Tab', keyCode: 9 }));
-        log('Price set. Value now: "' + el.value + '"');
+        // Dispatch 'change' directly — triggers validate_display_price()       // ← KEY FIX
+        // without calling blur(), so the modal stays open.                     // ← KEY FIX
+        el.dispatchEvent(new Event('change', { bubbles: true }));               // ← KEY FIX
+        log('Price set. Value now: "' + el.value + '". Change event dispatched (no blur).');
     }
 
     // ── Phase 1: /music page ──────────────────────────────────────────────────────
@@ -233,34 +206,35 @@
         buyBtn.click();
         log('Step 5: clicked.');
 
-        // Step 6: wait for #userPrice to appear in the DOM
         log('Step 6: waiting for #userPrice…');
-        try { await waitForElement('#userPrice'); }
-        catch (_) { showBanner('⚠️ Price input did not appear — skipping.', '#e67e22'); advance(); return; }
-
-        // Step 6b: re-query #userPrice fresh after Knockout finishes rendering.// ← KEY FIX
-        // The element captured above may be replaced by Knockout's template     // ← KEY FIX
-        // engine immediately after initial insertion. We poll for a settled     // ← KEY FIX
-        // live reference rather than reusing the stale one.                     // ← KEY FIX
-        log('Step 6b: waiting for settled #userPrice reference…');
         var priceInput;
-        try { priceInput = await waitForPriceInputReady(5000); }
-        catch (_) { showBanner('⚠️ Price input not ready — skipping.', '#e67e22'); advance(); return; }
+        try { priceInput = await waitForElement('#userPrice'); }
+        catch (_) { showBanner('⚠️ Price input did not appear — skipping.', '#e67e22'); advance(); return; }
+        log('Step 6: found, value="' + priceInput.value + '"');
 
-        // Step 7: set the price
+        // Brief pause for the modal to fully render before we touch the input
+        await wait(300);
+
+        // Re-query fresh in case Knockout replaced the element during render
+        priceInput = document.querySelector('#userPrice');
+        if (!priceInput) { showBanner('⚠️ #userPrice vanished — skipping.', '#e67e22'); advance(); return; }
+        log('Step 7: fresh reference, value="' + priceInput.value + '"');
+
         showBanner('💰 Entering ' + price + ' for "' + title + '" (' + queue.length + ' left after this)');
         setPriceInput(priceInput, price);
 
-        // Step 8: wait for Knockout to validate and show #downloadButtons_download
+        // Brief pause for Knockout to process the change event
+        await wait(300);
+
         log('Step 8: waiting for checkout container…');
         var container;
         try { container = await waitForCheckoutVisible(6000); }
-        catch (_) {
+        catch (e) {
+            log('Step 8 failed: ' + e.message);
             showBanner('⚠️ Checkout container never appeared — skipping.', '#e67e22');
             advance(); return;
         }
 
-        // Step 9: click the "Download Now" button inside the container
         var checkoutBtn = container.querySelector('button.download-panel-checkout-button');
         if (checkoutBtn) {
             log('Step 9: clicking "' + checkoutBtn.textContent.trim() + '"');
