@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      7.49
+// @version      7.50
 // @description  Queues every digital release on a Bandcamp /music page and POSTs
 //               each directly to the Bandcamp cart API — no modal interaction
 //               except for NYP releases, where the modal is opened briefly to
@@ -59,14 +59,15 @@
 //               v7.47: cart-wipe protection; single-release mode with amber
 //               warning; digital-item HTML logged when no .buyItemExtra.
 //               v7.48: free e-mail downloads are skipped and counted separately.
-//               v7.49: fixed a false cart-wipe detection. Bandcamp answers
-//               req=add in two shapes: a full-cart reply ("resync":true with
-//               cart_data.items) and an incremental reply (id, sync_num,
-//               subtotal, no cart_data). v7.47/7.48 treated the latter as an
-//               empty cart. The incremental reply is now accepted, and counts
-//               as a wipe only if its subtotal is 0 or falls below the previous
-//               add's subtotal. Unrecognised replies count as a failed release
-//               rather than a wipe, with the full reply logged.
+//               v7.49: fixed a false cart-wipe detection (incremental req=add
+//               replies are now recognised).
+//               v7.50: EXPERIMENT — the Empty cart button first tries to empty
+//               the cart with a single request: the same priced req=add for a
+//               free e-mail-download track that was observed to be followed by
+//               the cart being replaced with an empty one. The cart is read
+//               (req=cart) before and after, and everything is logged. If the
+//               cart is not empty afterwards, the button falls back to removing
+//               items one by one. Set EMPTY_CART_TRICK = false to disable.
 // @author       You
 // @match        *://*.bandcamp.com/music
 // @match        *://*.bandcamp.com/album/*
@@ -102,6 +103,14 @@
 
     const AMBER = '#d68910';
 
+    // Experimental fast "Empty cart": post a priced req=add for an item that is
+    // not sold through the cart. Observed (once) to be followed by the server
+    // returning a blank cart. The item below is "My Name in Ruins (live)" by
+    // The Declining Winter — a free e-mail-download track. Set to false to use
+    // item-by-item removal only.
+    const EMPTY_CART_TRICK = true;
+    const WIPE_ITEM = { type: 't', id: '956092344', price: '1.50' };
+
     const path = location.pathname.replace(/\/$/, '');
     const isAlbumOrTrack = /^\/(album|track)\//.test(path);
 
@@ -116,7 +125,7 @@
 
     // ── Logging ──────────────────────────────────────────────────────────────────
 
-    function log(msg) { console.log('[BC-Cart v7.49] ' + msg); }
+    function log(msg) { console.log('[BC-Cart v7.50] ' + msg); }
     function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
 
     // ── Stat helpers ─────────────────────────────────────────────────────────────
@@ -770,12 +779,15 @@
 
     // ── Empty-cart helpers ───────────────────────────────────────────────────────
 
-    function fetchCartItemIds() {
+    // Reads the current cart. Resolves { ok, ids } — ok is false if the request
+    // failed or the reply could not be parsed, so "failed to read" can be told
+    // apart from "cart is empty".
+    function readCart() {
         return new Promise(function (resolve) {
             cartRequest(['req=cart']).then(function (result) {
                 if (!result.ok || !result.parsed) {
-                    log('fetchCartItemIds: bad response');
-                    resolve([]);
+                    log('readCart: bad response');
+                    resolve({ ok: false, ids: [] });
                     return;
                 }
                 var items = [];
@@ -783,8 +795,8 @@
                 var ids = items.map(function (it) {
                     return it.cart_item_id || it.id || null;
                 }).filter(Boolean);
-                log('fetchCartItemIds: found ' + ids.length + ' item(s)');
-                resolve(ids);
+                log('readCart: found ' + ids.length + ' item(s)');
+                resolve({ ok: true, ids: ids });
             });
         });
     }
@@ -794,6 +806,39 @@
             'req=remove',
             'cart_item_id=' + encodeURIComponent(cartItemId),
         ]);
+    }
+
+    // EXPERIMENT: post a priced req=add for WIPE_ITEM (a free e-mail-download
+    // track) — the same request that was observed to be followed by the cart
+    // being replaced with an empty one — then re-read the cart to see what
+    // actually happened. Everything is logged.
+    async function emptyCartViaTrick() {
+        var before = await readCart();
+        log('Empty cart trick: BEFORE — read ok=' + before.ok +
+            ', ' + before.ids.length + ' item(s)');
+        if (!before.ok) return { skipped: true, before: before };
+
+        var result = await cartRequest([
+            'req=add',
+            'req_id='     + encodeURIComponent(randomId()),
+            'sync_num=1',
+            'local_id='   + encodeURIComponent(randomId()),
+            'item_type='  + encodeURIComponent(WIPE_ITEM.type),
+            'item_id='    + encodeURIComponent(WIPE_ITEM.id),
+            'unit_price=' + encodeURIComponent(WIPE_ITEM.price),
+            'quantity=1',
+        ]);
+        var replyText = '';
+        try { replyText = JSON.stringify(result.parsed).substring(0, 2000); } catch (_) {}
+        log('Empty cart trick: reply — http ok=' + result.ok + ' status=' + result.status +
+            ' body=' + replyText);
+
+        await wait(500);
+        var after = await readCart();
+        log('Empty cart trick: AFTER — read ok=' + after.ok +
+            ', ' + after.ids.length + ' item(s)');
+
+        return { skipped: false, before: before, after: after, result: result };
     }
 
     // Inject the "Empty cart" link into #sidecartFooter.
@@ -869,10 +914,52 @@
 
                 btn.style.pointerEvents = 'none';
                 btn.style.opacity       = '0.5';
-                btn.textContent         = 'Fetching…';
 
-                log('Empty cart: fetching item IDs…');
-                var ids = await fetchCartItemIds();
+                var ids = null;   // set when the item list is already known
+
+                // ── Experimental single-request empty ──
+                if (EMPTY_CART_TRICK) {
+                    btn.textContent = 'Emptying…';
+                    var t = await emptyCartViaTrick();
+
+                    if (!t.skipped) {
+                        var nBefore = t.before.ids.length;
+
+                        if (nBefore === 0) {
+                            log('Empty cart trick: cart was already empty — nothing to do.');
+                            location.reload();
+                            return;
+                        }
+
+                        if (t.after.ok && t.after.ids.length === 0) {
+                            log('Empty cart trick: RESULT — WORKED (' + nBefore + ' → 0).');
+                            showBanner('✅ Emptied via single request (' + nBefore +
+                                       ' → 0). Reloading…', '#27ae60');
+                            btn.textContent = 'Emptied';
+                            await wait(3000);
+                            location.reload();
+                            return;
+                        }
+
+                        var nAfter = t.after.ok ? t.after.ids.length : '?';
+                        log('Empty cart trick: RESULT — DID NOT EMPTY THE CART (' +
+                            nBefore + ' → ' + nAfter + '). Falling back to item-by-item removal.');
+                        showBanner('⚠️ Single-request empty did not work (' + nBefore +
+                                   ' → ' + nAfter + '). Removing items one by one…', AMBER);
+                        if (t.after.ok) ids = t.after.ids;
+                    } else {
+                        log('Empty cart trick: skipped — could not read the cart first. ' +
+                            'Falling back to item-by-item removal.');
+                    }
+                }
+
+                // ── Item-by-item removal ──
+                if (ids === null) {
+                    btn.textContent = 'Fetching…';
+                    log('Empty cart: fetching item IDs…');
+                    var c = await readCart();
+                    ids = c.ids;
+                }
 
                 if (!ids.length) {
                     log('Empty cart: cart already empty.');
