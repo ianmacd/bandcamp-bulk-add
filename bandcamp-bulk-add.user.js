@@ -1,9 +1,11 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      7.2
+// @version      7.5
 // @description  Queues every digital release on a Bandcamp /music page and POSTs
 //               each directly to the Bandcamp cart API — no modal interaction.
+//               NYP releases are detected and updated to the library minimum
+//               automatically via the cart API's additional_contribution_total.
 // @author       You
 // @match        *://*.bandcamp.com/music
 // @match        *://*.bandcamp.com/album/*
@@ -26,7 +28,7 @@
 
     const path = location.pathname.replace(/\/$/, '');
 
-    function log(msg) { console.log('[BC-Cart v7.2] ' + msg); }
+    function log(msg) { console.log('[BC-Cart v7.5] ' + msg); }
     function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
 
     function waitForElement(selector, timeoutMs) {
@@ -87,10 +89,17 @@
             var itemId   = current.id;
             var bandId   = tb.band_id || null;
             var minPrice = 0;
+
             var mnz = parseFloat(current.minimum_price_nonzero);
             var mn  = parseFloat(current.minimum_price);
             if (!isNaN(mnz) && mnz > 0) minPrice = mnz;
             else if (!isNaN(mn) && mn > 0) minPrice = mn;
+            // If still 0 this is a NYP release. We submit 0 first, then the
+            // cart API tells us the library minimum via
+            // additional_contribution_total, and we update the item to that.
+
+            log('getTralbumData: mnz=' + mnz + ' mn=' + mn + ' → minPrice=' + minPrice);
+
             return {
                 itemType: itemType,
                 itemId:   itemId,
@@ -104,23 +113,11 @@
         }
     }
 
-    function addToCart(tb) {
+    // Low-level POST to /cart/cb.
+    function cartRequest(params) {
         return new Promise(function (resolve) {
-            var params = [
-                'req=add',
-                'req_id='    + encodeURIComponent(randomId()),
-                'sync_num=1',
-                'local_id='  + encodeURIComponent(randomId()),
-                'item_type=' + encodeURIComponent(itemTypeCode(tb.itemType)),
-                'item_id='   + encodeURIComponent(tb.itemId),
-                'unit_price='+ encodeURIComponent(tb.minPrice.toFixed(2)),
-                'quantity=1',
-            ];
-            if (tb.bandId) params.push('band_id=' + encodeURIComponent(tb.bandId));
-            var body = params.join('&');
-
+            var body = params.filter(Boolean).join('&');
             log('POST /cart/cb: ' + body);
-
             GM_xmlhttpRequest({
                 method: 'POST',
                 url:    location.origin + '/cart/cb',
@@ -132,22 +129,79 @@
                 },
                 data: body,
                 onload: function (resp) {
-                    log('Cart API response ' + resp.status + ': ' + resp.responseText.substring(0, 300));
+                    log('Cart API response ' + resp.status + ': ' + resp.responseText.substring(0, 400));
                     var parsed = null;
                     try { parsed = JSON.parse(resp.responseText); } catch (_) {}
                     resolve({
                         ok:     resp.status >= 200 && resp.status < 300,
                         status: resp.status,
                         parsed: parsed,
-                        raw:    resp.responseText
                     });
                 },
                 onerror: function (err) {
                     log('Cart API network error: ' + JSON.stringify(err));
-                    resolve({ ok: false, status: 0, parsed: null, raw: '' });
+                    resolve({ ok: false, status: 0, parsed: null });
                 },
             });
         });
+    }
+
+    // Add one item to the cart, then — if it is NYP — update it to the
+    // library minimum that the cart API reports back.
+    async function addToCart(tb) {
+        var localId = randomId();
+        var reqId   = randomId();
+        var typeCode = itemTypeCode(tb.itemType);
+
+        // Step 1: add at the stated minimum (0.00 for NYP).
+        var addResult = await cartRequest([
+            'req=add',
+            'req_id='    + encodeURIComponent(reqId),
+            'sync_num=1',
+            'local_id='  + encodeURIComponent(localId),
+            'item_type=' + encodeURIComponent(typeCode),
+            'item_id='   + encodeURIComponent(tb.itemId),
+            'unit_price='+ encodeURIComponent(tb.minPrice.toFixed(2)),
+            'quantity=1',
+            tb.bandId ? 'band_id=' + encodeURIComponent(tb.bandId) : '',
+        ]);
+
+        if (!addResult.ok || !addResult.parsed || addResult.parsed.req !== 'add') {
+            log('addToCart: add step failed');
+            return { ok: false, parsed: addResult.parsed };
+        }
+
+        var p = addResult.parsed;
+
+        // Step 2: if Bandcamp signals a library-minimum shortfall, update the
+        // item immediately to additional_contribution_total. Because we process
+        // one item at a time, this value equals the per-release library minimum.
+        if (p.has_additional_contribution && p.additional_contribution_total > 0) {
+            var libraryMin = p.additional_contribution_total;
+            log('NYP library minimum detected: ' + libraryMin + ' ' + p.currency + ' — updating item.');
+
+            var updateResult = await cartRequest([
+                'req=update',
+                'req_id='    + encodeURIComponent(randomId()),
+                'sync_num='  + encodeURIComponent((p.sync_num || 1) + 1),
+                'local_id='  + encodeURIComponent(localId),
+                'item_type=' + encodeURIComponent(typeCode),
+                'item_id='   + encodeURIComponent(tb.itemId),
+                'unit_price='+ encodeURIComponent(libraryMin.toFixed(2)),
+                'quantity=1',
+                tb.bandId ? 'band_id=' + encodeURIComponent(tb.bandId) : '',
+            ]);
+
+            if (!updateResult.ok || !updateResult.parsed || updateResult.parsed.req !== 'update') {
+                log('addToCart: update step failed');
+                return { ok: false, parsed: updateResult.parsed };
+            }
+
+            log('addToCart: updated to library minimum ' + libraryMin + ' ' + p.currency);
+            return { ok: true, parsed: updateResult.parsed, libraryMin: libraryMin, currency: p.currency };
+        }
+
+        return { ok: true, parsed: p, libraryMin: tb.minPrice, currency: p.currency };
     }
 
     // ── Phase 1: /music page ─────────────────────────────────────────────────────
@@ -230,28 +284,20 @@
         }
         log('Step 3: title="' + tb.title + '" type=' + tb.itemType + '(' + itemTypeCode(tb.itemType) + ') id=' + tb.itemId + ' bandId=' + tb.bandId + ' price=' + tb.minPrice);
 
-        showBanner('🛒 Adding "' + tb.title + '" (£' + tb.minPrice.toFixed(2) + ') to cart…');
+        showBanner('🛒 Adding "' + tb.title + '" to cart…');
 
         var result = await addToCart(tb);
 
-        // ── SUCCESS CHECK ───────────────────────────────────────────────────────
-        // Bandcamp returns HTTP 200 with a cart_data key on success.             // ← FIX
-        // There is no "ok: true" in the response — that was the wrong check.    // ← FIX
-        // A genuine failure returns HTTP 4xx/5xx or an "errors" array.           // ← FIX
-        var succeeded = result.ok &&
-                        result.parsed !== null &&
-                        result.parsed.cart_data !== undefined;
-
-        if (succeeded) {
-            var itemCount = 0;
-            try { itemCount = result.parsed.cart_data.items.length; } catch (_) {}
-            showBanner('✅ Added "' + tb.title + '" to cart! (' + queue.length + ' left, cart now has ' + itemCount + ' item(s))', '#27ae60');
+        if (result.ok) {
+            var displayPrice = (result.libraryMin || tb.minPrice).toFixed(2);
+            var currency     = result.currency || '';
+            showBanner('✅ Added "' + tb.title + '" at ' + currency + ' ' + displayPrice + ' (' + queue.length + ' left)', '#27ae60');
         } else {
             var errMsg = '';
             if (result.parsed && result.parsed.errors) {
                 try { errMsg = result.parsed.errors[0].reason; } catch (_) {}
             }
-            if (!errMsg) errMsg = 'HTTP ' + result.status;
+            if (!errMsg) errMsg = 'no detail available';
             log('Step 4 FAILED: ' + errMsg);
             showBanner('⚠️ Failed for "' + tb.title + '": ' + errMsg, '#e67e22');
         }
