@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      7.35
+// @version      7.36
 // @description  Queues every digital release on a Bandcamp /music page and POSTs
 //               each directly to the Bandcamp cart API — no modal interaction
 //               except for NYP releases, where the modal is opened briefly to
@@ -32,6 +32,9 @@
 //               prompt is shown on the next album/track page load.
 //               A summary banner at the end shows counts of added, already
 //               owned, no digital option, and failed releases.
+//               A small "Empty Cart" button is injected into the cart inset
+//               widget (top-right of every matched page) when the cart is
+//               non-empty, offering a one-click way to clear all items.
 // @author       You
 // @match        *://*.bandcamp.com/music
 // @match        *://*.bandcamp.com/album/*
@@ -52,16 +55,15 @@
 
     const QUEUE_KEY     = 'bc_cart_queue';
     const ACTIVE_KEY    = 'bc_cart_active';
-    const TOTAL_KEY     = 'bc_cart_total';   // original queue size, for X of Y display
-    const NEXT_KEY      = 'bc_cart_next';    // URL the script intends to navigate to next
-    const DELAY_KEY     = 'bc_cart_delay';   // per-session delay override (ms)
-    const DELAY_DEFAULT = 1500;              // fallback when no override is set
+    const TOTAL_KEY     = 'bc_cart_total';
+    const NEXT_KEY      = 'bc_cart_next';
+    const DELAY_KEY     = 'bc_cart_delay';
+    const DELAY_DEFAULT = 1500;
 
-    // Run-summary counters (persist across page navigations via GM_setValue).
-    const STAT_ADDED  = 'bc_stat_added';    // successfully added to cart
-    const STAT_OWNED  = 'bc_stat_owned';    // already owned
-    const STAT_NODIG  = 'bc_stat_nodig';    // no digital option available
-    const STAT_FAILED = 'bc_stat_failed';   // cart error or unreadable data
+    const STAT_ADDED  = 'bc_stat_added';
+    const STAT_OWNED  = 'bc_stat_owned';
+    const STAT_NODIG  = 'bc_stat_nodig';
+    const STAT_FAILED = 'bc_stat_failed';
 
     const path = location.pathname.replace(/\/$/, '');
     const isAlbumOrTrack = /^\/(album|track)\//.test(path);
@@ -77,7 +79,7 @@
 
     // ── Logging ──────────────────────────────────────────────────────────────────
 
-    function log(msg) { console.log('[BC-Cart v7.35] ' + msg); }
+    function log(msg) { console.log('[BC-Cart v7.36] ' + msg); }
     function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
 
     // ── Stat helpers ─────────────────────────────────────────────────────────────
@@ -279,12 +281,6 @@
     }
 
     // ── Grid URL fetcher ─────────────────────────────────────────────────────────
-    //
-    // Bandcamp server-renders the first ~16 releases as <li> children (in correct
-    // grid order, newest-first). The remaining releases are in the data-client-items
-    // attribute on <ol#music-grid> as entity-encoded JSON: [{page_url, …}, …].
-    // We read <li> anchors first (to preserve grid order), then append any URLs from
-    // data-client-items that were not already seen. The seen map deduplicates.
 
     function fetchGridUrls(musicUrl, callback) {
         log('fetchGridUrls: ' + musicUrl);
@@ -302,7 +298,6 @@
                 var doc        = parser.parseFromString(resp.responseText, 'text/html');
                 var seen = {}, urls = [];
 
-                // Pass 1: server-rendered <li> anchors — first ~16 in correct grid order.
                 var anchors = Array.from(
                     doc.querySelectorAll('#music-grid li[data-item-id] a[href]'));
                 anchors.forEach(function (a) {
@@ -312,7 +307,6 @@
                 });
                 log('fetchGridUrls: <li> pass → ' + urls.length + ' release(s)');
 
-                // Pass 2: data-client-items JSON — remaining releases not server-rendered.
                 var grid = doc.querySelector('ol#music-grid');
                 var clientItemsAttr = grid && grid.getAttribute('data-client-items');
                 if (clientItemsAttr) {
@@ -379,13 +373,11 @@
             var text = el.textContent.trim();
             log('readDomPriceSymbol candidate[' + i + ']: "' + text.substring(0, 80) + '"');
 
-            // Strategy 1: bare ISO code e.g. "SEK"
             if (/^[A-Z]{3}$/.test(text) && !AUDIO_FORMAT_WORDS[text]) {
                 log('readDomPriceSymbol: bare ISO "' + text + '"');
                 return symbolFromIso(text);
             }
 
-            // Strategy 2: leading symbol before first digit e.g. "£9.99"
             var m2 = text.match(/^([^\d\s][^\d]*?)\s*\d/);
             if (m2) {
                 var sym2 = m2[1].trim();
@@ -395,7 +387,6 @@
                 }
             }
 
-            // Strategy 3: trailing symbol after digit group e.g. "84 kr"
             var m3 = text.match(/\d[\d.,]*\s+([A-Za-z]+)\s*$/);
             if (m3) {
                 var sym3 = m3[1].trim();
@@ -593,9 +584,178 @@
         return { ok: true, parsed: result.parsed, libraryMin: tb.minPrice, cartCurrency: cartCurrency };
     }
 
+    // ── Empty-cart helpers ───────────────────────────────────────────────────────
+
+    // Fetch all current cart item IDs via req=cart.
+    function fetchCartItemIds() {
+        return new Promise(function (resolve) {
+            cartRequest(['req=cart']).then(function (result) {
+                if (!result.ok || !result.parsed) {
+                    log('fetchCartItemIds: bad response');
+                    resolve([]);
+                    return;
+                }
+                var items = [];
+                try { items = result.parsed.cart_data.items || []; } catch (_) {}
+                var ids = items.map(function (it) {
+                    return it.cart_item_id || it.id || null;
+                }).filter(Boolean);
+                log('fetchCartItemIds: found ' + ids.length + ' item(s)');
+                resolve(ids);
+            });
+        });
+    }
+
+    // Remove a single item from the cart by its cart_item_id.
+    function removeCartItem(cartItemId) {
+        return cartRequest([
+            'req=remove',
+            'cart_item_id=' + encodeURIComponent(cartItemId),
+        ]);
+    }
+
+    // Inject the "Empty Cart" button into the cart widget once it appears.
+    // The button is placed as a small inline link inside the cart header/footer.
+    // It hides itself when the cart is empty.
+    function injectEmptyCartButton() {
+        // Bandcamp renders the cart inset as a div with class "shopping-cart" or
+        // similar. We try several selectors in priority order and observe for
+        // whichever appears first, then inject once.
+        var CART_SELECTORS = [
+            '.shopping-cart',
+            '#shopping_cart',
+            '.cart-widget',
+            '[id*="shopping"]',
+        ];
+
+        var injected = false;
+
+        function tryInject() {
+            if (injected) return;
+            var cartEl = null;
+            for (var i = 0; i < CART_SELECTORS.length; i++) {
+                cartEl = document.querySelector(CART_SELECTORS[i]);
+                if (cartEl) break;
+            }
+            if (!cartEl) return;
+            injected = true;
+            doInject(cartEl);
+        }
+
+        function doInject(cartEl) {
+            // Build a small, muted "Empty cart" link-style button.
+            var btn = document.createElement('button');
+            btn.id          = 'bc-empty-cart-btn';
+            btn.textContent = 'Empty cart';
+            Object.assign(btn.style, {
+                display:         'inline-block',
+                marginTop:       '6px',
+                padding:         '2px 7px',
+                fontSize:        '11px',
+                lineHeight:      '1.5',
+                cursor:          'pointer',
+                border:          '1px solid #aaa',
+                borderRadius:    '3px',
+                background:      'transparent',
+                color:           '#999',
+                fontFamily:      'inherit',
+                verticalAlign:   'middle',
+                opacity:         '0.75',
+                transition:      'opacity 0.15s',
+            });
+            btn.addEventListener('mouseover', function () { btn.style.opacity = '1'; });
+            btn.addEventListener('mouseout',  function () { btn.style.opacity = '0.75'; });
+
+            // Insert at the bottom of the cart widget.
+            cartEl.appendChild(btn);
+            log('injectEmptyCartButton: button injected into ' +
+                (cartEl.id || cartEl.className || cartEl.tagName));
+
+            // Show/hide based on cart state — observe the cart widget for
+            // changes so we react when items are added/removed externally.
+            function syncVisibility() {
+                // A non-empty Bandcamp cart shows at least one item row.
+                // We check for any <li> or element with "cart-item" in the class,
+                // or fall back to a text-content heuristic (presence of a price).
+                var hasItems =
+                    !!cartEl.querySelector('li') ||
+                    !!cartEl.querySelector('[class*="item"]') ||
+                    /\d/.test(cartEl.textContent);
+                btn.style.display = hasItems ? 'inline-block' : 'none';
+            }
+            syncVisibility();
+
+            var visObs = new MutationObserver(syncVisibility);
+            visObs.observe(cartEl, { childList: true, subtree: true });
+
+            btn.addEventListener('click', async function () {
+                if (!confirm('Empty your Bandcamp cart?\n\nThis will remove all items and cannot be undone.')) {
+                    return;
+                }
+                btn.disabled      = true;
+                btn.textContent   = 'Emptying…';
+                btn.style.opacity = '0.5';
+
+                log('Empty cart: fetching item IDs…');
+                var ids = await fetchCartItemIds();
+
+                if (!ids.length) {
+                    btn.textContent   = 'Already empty';
+                    btn.style.opacity = '0.5';
+                    setTimeout(function () {
+                        btn.textContent = 'Empty cart';
+                        btn.disabled    = false;
+                        btn.style.opacity = '0.75';
+                    }, 2000);
+                    return;
+                }
+
+                log('Empty cart: removing ' + ids.length + ' item(s)…');
+                var removed = 0;
+                var failed  = 0;
+                for (var i = 0; i < ids.length; i++) {
+                    btn.textContent = 'Removing ' + (i + 1) + ' / ' + ids.length + '…';
+                    var res = await removeCartItem(ids[i]);
+                    if (res.ok) { removed++; } else { failed++; }
+                    if (i < ids.length - 1) await wait(300);
+                }
+
+                log('Empty cart: done — ' + removed + ' removed, ' + failed + ' failed.');
+
+                if (failed === 0) {
+                    btn.textContent = '✓ Cart emptied';
+                } else {
+                    btn.textContent = removed + ' removed, ' + failed + ' failed';
+                }
+                btn.style.opacity = '0.5';
+
+                // After a brief pause, reset the button and re-check visibility.
+                setTimeout(function () {
+                    btn.textContent   = 'Empty cart';
+                    btn.disabled      = false;
+                    btn.style.opacity = '0.75';
+                    syncVisibility();
+                }, 2500);
+            });
+        }
+
+        // Try immediately, then observe for late-rendering cart widgets.
+        tryInject();
+        if (!injected) {
+            var obs = new MutationObserver(function () {
+                tryInject();
+                if (injected) obs.disconnect();
+            });
+            obs.observe(document.body, { childList: true, subtree: true });
+            // Give up after 20 s.
+            setTimeout(function () { obs.disconnect(); }, 20000);
+        }
+    }
+
+    // Run the empty-cart button injector on every matched page.
+    injectEmptyCartButton();
+
     // ── Core page processor ──────────────────────────────────────────────────────
-    //
-    // progress (optional): { idx: <1-based position>, total: <original queue size> }
 
     async function processPage(queue, advance, progress) {
 
@@ -711,7 +871,6 @@
 
             function readLocalGridUrls() {
                 var seen = {}, urls = [];
-                // <li> anchors first (correct grid order), then data-client-items.
                 Array.from(
                     document.querySelectorAll('#music-grid li[data-item-id] a[href]')
                 ).forEach(function (a) {
@@ -772,9 +931,6 @@
         var currentUrl   = normaliseUrl(location.href);
         var expectedNext = GM_getValue(NEXT_KEY, '');
 
-        // If the current page is not the URL the script intended to navigate to,
-        // the queue was interrupted (browser closed, tab reloaded manually, etc.).
-        // Ask the user whether to resume or discard.
         if (expectedNext && normaliseUrl(expectedNext) !== currentUrl) {
             var queue0;
             try { queue0 = JSON.parse(GM_getValue(QUEUE_KEY, '[]')); }
@@ -798,7 +954,6 @@
                 clearQueueState();
                 showBanner('🗑 Queue discarded.', '#7f8c8d');
                 log('User chose to discard interrupted queue.');
-                // Fall through to Phase 2b.
             } else {
                 log('User chose to resume interrupted queue.');
                 GM_deleteValue(NEXT_KEY);
@@ -816,14 +971,13 @@
         var queue;
         try { queue = JSON.parse(GM_getValue(QUEUE_KEY, '[]')); } catch (_) { queue = []; }
 
-        // Remove the current page from the front of the queue if present.
         if (queue.length && queue[0] === normaliseUrl(location.href)) queue.shift();
         GM_setValue(QUEUE_KEY, JSON.stringify(queue));
 
         showAbortButton();
 
         var queueTotal = parseInt(GM_getValue(TOTAL_KEY, 0), 10) || queue.length + 1;
-        var queueIdx   = queueTotal - queue.length; // 1-based position of the current page
+        var queueIdx   = queueTotal - queue.length;
 
         function advanceQueue() {
             if (aborted) { hideAbortButton(); return; }
@@ -918,7 +1072,7 @@
                 if (idx < 0) { idx = 0; }
 
                 var queueRest     = allUrls.slice(idx + 1);
-                var fromHereTotal = queueRest.length + 1; // +1 for the current page
+                var fromHereTotal = queueRest.length + 1;
 
                 GM_setValue(QUEUE_KEY,   JSON.stringify(queueRest));
                 GM_setValue(ACTIVE_KEY,  '1');
@@ -927,7 +1081,6 @@
                 GM_setValue(STAT_OWNED,  0);
                 GM_setValue(STAT_NODIG,  0);
                 GM_setValue(STAT_FAILED, 0);
-                // No NEXT_KEY here — we are already on the first page.
 
                 log('Phase 2b: queued ' + queueRest.length + ' after current');
                 showBanner('▶ Processing this release + ' +
@@ -956,7 +1109,6 @@
                     }, 500);
                 }
 
-                // idx=1 because we are currently processing the first release.
                 processPage(queueRest, advanceFromHere, { idx: 1, total: fromHereTotal });
             }
 
