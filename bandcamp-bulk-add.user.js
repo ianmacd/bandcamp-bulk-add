@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      7.74
+// @version      7.75
 // @description  Queues every digital release on a Bandcamp /music page and POSTs
 //               each directly to the Bandcamp cart API — no modal interaction
 //               except for NYP releases, where the modal is opened briefly to
@@ -256,6 +256,20 @@
 //               total must now have risen by the release's price (when the
 //               item's currency is the cart's), and a full-cart reply is
 //               compared by row id (CARTIDS_KEY) instead of by count.
+//               v7.75: the v7.74 check still missed a removal, because it
+//               cannot work when the item's currency differs from the cart's
+//               (EUR items in a USD cart: the price cannot be added to the
+//               total), and a removed €7 item followed by an added €7 item
+//               leaves the total unchanged. Bandcamp's own sequence number is
+//               now checked as well: the reply's sync_num rises by exactly one
+//               for every change made to the cart (observed in a 25-release
+//               run: 2, 3, 4, 5, 7, 8 … 27, the gap being a removal made in
+//               another tab). A rise of more than one means that something
+//               other than this script changed the cart, and the run is paused
+//               with the Resume / Stop prompt. The total and row-id checks
+//               remain, and all findings of one reply are shown in one prompt.
+//               The last sync_num is kept in SYNC_KEY. A change made after the
+//               final release has been added cannot be detected.
 // @author       You
 // @match        *://*.bandcamp.com/music
 // @match        *://*.bandcamp.com/album/*
@@ -286,6 +300,7 @@
     const CARTCOUNT_KEY = 'bc_cart_count';
     const CARTIDS_KEY   = 'bc_cart_ids';
     const SUBTOTAL_KEY  = 'bc_cart_subtotal';
+    const SYNC_KEY      = 'bc_cart_sync';
     const DISCOG_KEY    = 'bc_cart_discog_paused';
     const RELOAD_KEY    = 'bc_cart_after_reload';
 
@@ -306,7 +321,7 @@
 
     const RUN_KEYS = [
         QUEUE_KEY, ACTIVE_KEY, TOTAL_KEY, NEXT_KEY, CARTCOUNT_KEY, CARTIDS_KEY, SUBTOTAL_KEY,
-        DISCOG_KEY, RELOAD_KEY,
+        SYNC_KEY, DISCOG_KEY, RELOAD_KEY,
         STAT_ADDED, STAT_OWNED, STAT_NODIG, STAT_FAILED, STAT_FREE, STAT_EXPENSIVE,
     ];
 
@@ -424,7 +439,7 @@
     // ── Logging ──────────────────────────────────────────────────────────────────
 
     function log(msg) {
-        console.log('[BC-Cart v7.74] ' + msg);
+        console.log('[BC-Cart v7.75] ' + msg);
         // Remember why the in-place side-cart update failed (shown after a
         // fallback reload).
         var m = /^(?:updateSideCartInPlace: |refreshSideCart: the in-place update threw: )(.*)$/.exec(msg);
@@ -495,6 +510,7 @@
         stDel(CARTCOUNT_KEY);
         stDel(CARTIDS_KEY);
         stDel(SUBTOTAL_KEY);
+        stDel(SYNC_KEY);
     }
 
     function buildSummary() {
@@ -1920,6 +1936,51 @@
         });
     }
 
+    // Findings that the cart was changed by something other than this script
+    // (see addToCart) are objects { text, accept }. "text" says what was
+    // found; "accept" makes the new figures the baseline, and is called only
+    // when the user has decided to go on. combineDrops merges the findings of
+    // one reply into one, so that the user is asked once.
+    function combineDrops(list) {
+        list = list.filter(Boolean);
+        if (!list.length) return null;
+        return {
+            text:   list.map(function (d) { return d.text; }).join('; and '),
+            accept: function () { list.forEach(function (d) { d.accept(); }); },
+        };
+    }
+
+    // The sequence-number check (v7.75). Bandcamp's sync_num rises by exactly
+    // one for every change made to the cart (add or delete), by whichever tab
+    // or page makes it. This script's own requests are one change each, so a
+    // reply whose sync_num is more than one above the previous reply's means
+    // that something else changed the cart in between. Unlike the total, this
+    // does not depend on prices or currencies. The first reply of a run only
+    // sets the baseline. Returns a finding, or null (and then stores the new
+    // number at once).
+    function checkSyncNum(newSync) {
+        var n = parseInt(newSync, 10);
+        if (isNaN(n)) {
+            log('addToCart: the reply has no sync_num; the sequence check is skipped');
+            return null;
+        }
+        var prev = parseInt(stGet(SYNC_KEY, ''), 10);
+        log('addToCart: sequence check: previous sync_num ' +
+            (isNaN(prev) ? 'n/a' : prev) + ', now ' + n);
+        if (!isNaN(prev) && n > prev + 1) {
+            var missed = n - prev - 1;
+            return {
+                text:   'the cart\'s sequence number went from ' + prev + ' to ' + n +
+                        ', which means that ' + missed + ' change' +
+                        (missed === 1 ? ' was' : 's were') +
+                        ' made to the cart by something other than this script',
+                accept: function () { stSet(SYNC_KEY, n); },
+            };
+        }
+        stSet(SYNC_KEY, n);
+        return null;
+    }
+
     // addToCart validates the server's reply. Bandcamp answers req=add in two
     // shapes:
     //
@@ -1940,6 +2001,10 @@
     //      has not risen by this release's price (v7.74) is still ok (the
     //      release was added) but carries "drop": an item was probably removed
     //      elsewhere.
+    //
+    //   In both shapes (v7.75) the reply's sync_num must be exactly one above
+    //   that of the previous reply (see checkSyncNum); otherwise the reply
+    //   carries "drop" as well.
     //
     // Any other shape is a failed release (wiped:false), not a wipe.
     async function addToCart(tb, itemIso) {
@@ -1969,7 +2034,6 @@
         if (cd && typeof cd === 'object') {
             var items = Array.isArray(cd.items) ? cd.items : [];
             var itemCount = items.length;
-            var prevCount = parseInt(stGet(CARTCOUNT_KEY, ''), 10);
 
             if (itemCount === 0) {
                 return {
@@ -1986,9 +2050,9 @@
             if (!Array.isArray(prevIds)) prevIds = [];
             var nowIds  = items.map(function (it) { return String(it.id); });
             var goneIds = prevIds.filter(function (id) { return nowIds.indexOf(id) < 0; });
-            var countDrop = null;
+            var idDrop = null;
             if (goneIds.length) {
-                countDrop = {
+                idDrop = {
                     text:   goneIds.length + ' item(s) that were in the cart after the ' +
                             'previous release (row id ' + goneIds.join(', ') +
                             ') are no longer in it',
@@ -2001,13 +2065,15 @@
                 stSet(CARTIDS_KEY, JSON.stringify(nowIds));
                 stSet(CARTCOUNT_KEY, itemCount);
             }
+            var syncDropA = checkSyncNum(cd.sync_num != null ? cd.sync_num : reply.sync_num);
+            var dropA = combineDrops([idDrop, syncDropA]);
             log('addToCart: full-cart reply; cart now holds ' + itemCount + ' item(s)');
 
             var present = items.some(function (it) {
                 return String(it.item_id) === String(tb.itemId);
             });
             if (!present) {
-                if (countDrop) countDrop.accept();   // the release failed: nothing to ask about
+                if (dropA) dropA.accept();   // the release failed: nothing to ask about
                 return {
                     ok: false, wiped: false, parsed: reply,
                     reason: 'the item is not in the cart returned by the server',
@@ -2024,7 +2090,7 @@
             }
 
             return { ok: true, parsed: reply, libraryMin: tb.minPrice,
-                     cartCurrency: cartCurrency, drop: countDrop };
+                     cartCurrency: cartCurrency, drop: dropA };
         }
 
         // ── Shape B: incremental reply ──
@@ -2056,6 +2122,8 @@
             // and adding a £9 release leaves the total higher. The price is
             // added only when the item's currency is the cart's, since
             // otherwise the cart converts it; then only a plain fall is caught.
+            // (That is why the sequence number is checked too: see
+            // checkSyncNum.)
             var cur = reply.currency ? reply.currency + ' ' : '';
             var sameCur = !!itemIso && !!reply.currency &&
                 String(itemIso).toUpperCase() === String(reply.currency).toUpperCase();
@@ -2080,6 +2148,7 @@
             } else {
                 stSet(SUBTOTAL_KEY, cartTotal);
             }
+            var syncDropB = checkSyncNum(reply.sync_num);
             // Row ids are tracked here too, so that a later full-cart reply can
             // be compared with them.
             if (reply.id != null) {
@@ -2098,7 +2167,7 @@
             // The reply's "currency" is the cart's display currency, not the
             // item's, so it is deliberately not returned as cartCurrency.
             return { ok: true, parsed: reply, libraryMin: tb.minPrice,
-                     cartCurrency: '', drop: totalDrop };
+                     cartCurrency: '', drop: combineDrops([totalDrop, syncDropB]) };
         }
 
         // ── Unrecognised shape ──
@@ -2110,10 +2179,11 @@
         };
     }
 
-    // ── Cart total fell during a run (v7.73) ─────────────────────────────────────
+    // ── The cart was changed by something else during a run (v7.73) ──────────────
     //
-    // Shown when a reply to req=add shows that something has left the cart since
-    // the previous release (a lower total than expected, or a missing row id).
+    // Shown when a reply to req=add shows that the cart has been changed since
+    // the previous release by something other than this script (a lower total
+    // than expected, a missing row id, or a sequence number that has jumped).
     // The release itself has been added; the likely cause is an item removed
     // elsewhere, for example in another tab. The prompt is a box on the page
     // (not confirm(), which blocks the page and may not be shown in a
@@ -2141,10 +2211,10 @@
             });
 
             var msg = document.createElement('div');
-            msg.textContent = '⚠️ ' + what.charAt(0).toUpperCase() + what.slice(1) +
-                '. Adding "' + title + '" cannot cause that, so an item was probably ' +
-                'removed from the cart elsewhere, for example in another tab. "' +
-                title + '" itself has been added. Resume the run, or stop it here?';
+            msg.textContent = '⚠️ Since the previous release, ' + what + '. ' +
+                'That suggests that an item was removed from the cart (or added to it) ' +
+                'elsewhere, for example in another tab. "' + title + '" itself has ' +
+                'been added. Resume the run, or stop it here?';
             box.appendChild(msg);
 
             var timer = null;
@@ -2659,12 +2729,12 @@
             return;
         }
 
-        // Something has left the cart since the previous release (a lower total
-        // than expected, or a missing row id). The release itself was added, so
-        // this is probably an item removed elsewhere (another tab): let the
-        // user decide.
+        // Something has changed the cart since the previous release (a lower
+        // total than expected, a missing row id, or a sequence number that has
+        // jumped). The release itself was added, so this is probably an item
+        // removed elsewhere (another tab): let the user decide.
         if (result.ok && result.drop) {
-            log('CART DROP at "' + tb.title + '" (id ' + tb.itemId + '): ' + result.drop.text);
+            log('CART CHANGED ELSEWHERE at "' + tb.title + '" (id ' + tb.itemId + '): ' + result.drop.text);
             var decision = await askAboutCartDrop(tb.title, result.drop.text);
             if (decision === 'abort') {
                 // abortQueue has already cleared the state and shown its banner.
@@ -2677,13 +2747,13 @@
                 aborted = true;
                 clearQueueState();
                 hideAbortButton();
-                log('Queue stopped by the user after a cart drop. Summary: ' + dropSummary);
+                log('Queue stopped by the user after a cart change. Summary: ' + dropSummary);
                 showBanner('⛔ Queue stopped after "' + tb.title + '" (added): ' +
                            result.drop.text + '. So far: ' + dropSummary + '.', AMBER);
                 return;
             }
             result.drop.accept();
-            log('Cart drop accepted by the user: the new figure is the baseline');
+            log('Cart change accepted by the user: the new figures are the baseline');
         }
 
         if (result.ok) {
