@@ -1,9 +1,10 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      4.2
+// @version      4.3
 // @description  Queues every digital release on a Bandcamp /music page and, for
-//               each one, enters the correct minimum price and clicks checkout.
+//               each one, enters the correct minimum price and clicks the
+//               "Download Now" (Add to Cart) button.
 // @author       You
 // @match        *://*.bandcamp.com/music
 // @match        *://*.bandcamp.com/album/*
@@ -42,6 +43,28 @@
         });
     }
 
+    // Wait for #downloadButtons_download to become visible.                     // ← KEY FIX
+    // Knockout sets style.display to show/hide this container after validating  // ← KEY FIX
+    // the price. We observe the style attribute directly.                       // ← KEY FIX
+    function waitForCheckoutVisible(timeoutMs) {
+        timeoutMs = timeoutMs || 8000;
+        return new Promise(function (resolve, reject) {
+            var container = document.querySelector('#downloadButtons_download');
+            if (!container) { reject(new Error('No #downloadButtons_download')); return; }
+            // Already visible?
+            if (container.style.display !== 'none' && container.style.display !== '') {
+                resolve(container); return;
+            }
+            var obs = new MutationObserver(function () {
+                if (container.style.display !== 'none') {
+                    obs.disconnect(); resolve(container);
+                }
+            });
+            obs.observe(container, { attributes: true, attributeFilter: ['style'] });
+            setTimeout(function () { obs.disconnect(); reject(new Error('Timeout waiting for checkout container')); }, timeoutMs);
+        });
+    }
+
     function showBanner(msg, colour) {
         colour = colour || '#1da0c3';
         var el = document.getElementById('bc-bulk-banner');
@@ -61,28 +84,18 @@
         console.log('[BC-Cart]', msg);
     }
 
-    // ── The correct way to set a React-controlled input ──────────────────────────
-    //
-    // React intercepts the native HTMLInputElement value setter and replaces it
-    // with its own. A plain `el.value = x` assignment calls React's setter, which
-    // records the change BUT React then immediately resets the displayed value from
-    // its own internal state on the next render — so the field appears filled but
-    // React's state has not actually updated, and the checkout button stays inert.
-    //
-    // The fix: call the ORIGINAL native prototype setter directly (bypassing
-    // React's override), then dispatch a native 'input' event. React's synthetic
-    // event system listens for native 'input' events and uses them to update its
-    // internal state. After that, 'change' is fired for good measure.
-    //
-    // This is exactly what React's own test utilities do internally, and it is the
-    // only reliable way to programmatically set a React controlled input's value.
-    function setReactInputValue(el, value) {                                     // ← KEY FIX
-        var nativeSetter = Object.getOwnPropertyDescriptor(                      // ← KEY FIX
-            window.HTMLInputElement.prototype, 'value'                           // ← KEY FIX
-        ).set;                                                                   // ← KEY FIX
-        nativeSetter.call(el, value);                                            // ← KEY FIX
-        el.dispatchEvent(new Event('input',  { bubbles: true }));                // ← KEY FIX
-        el.dispatchEvent(new Event('change', { bubbles: true }));                // ← KEY FIX
+    // Set the Knockout-controlled #userPrice input correctly.                   // ← KEY FIX
+    //                                                                           // ← KEY FIX
+    // The buy modal uses Knockout.js (tko variant), not React. Knockout's       // ← KEY FIX
+    // value binding observes the 'input' event to update its internal           // ← KEY FIX
+    // observable, and fires validate_display_price() on 'blur'. The sequence:  // ← KEY FIX
+    //   focus → set value → dispatch 'input' → blur                            // ← KEY FIX
+    // is what makes Knockout accept the value and show #downloadButtons_download.
+    function setKnockoutInputValue(el, value) {                                  // ← KEY FIX
+        el.focus();                                                              // ← KEY FIX
+        el.value = value;                                                        // ← KEY FIX
+        el.dispatchEvent(new Event('input', { bubbles: true }));                 // ← KEY FIX
+        el.blur();                                                               // ← KEY FIX
     }                                                                            // ← KEY FIX
 
     // ── Phase 1: /music page ──────────────────────────────────────────────────────
@@ -140,7 +153,7 @@
 
     async function processPage() {
 
-        // 1. Wait for buyItems to render
+        // 1. Wait for buyItems
         try { await waitForElement('li.buyItem'); }
         catch (_) { showBanner('⚠️ No buy items loaded — skipping.', '#e67e22'); advance(); return; }
 
@@ -154,102 +167,77 @@
         var titleEl = digitalItem.querySelector('.buyItemPackageTitle');
         var title   = titleEl ? titleEl.textContent.trim() : '(unknown)';
 
-        // 3. Read the minimum price from data-tralbum.
-        //
-        //    Both "fixed price" and "name your price" items use minimum_price_nonzero
-        //    as the correct floor — confirmed from diagnostic output:
-        //
-        //      File 1 (fixed, per user): minimum_price=0, minimum_price_nonzero=7
-        //      File 2 (NYP, per user):   minimum_price=7, minimum_price_nonzero=7
-        //
-        //    minimum_price_nonzero is the definitive floor for both types.        // ← KEY FIX
-        //    minimum_price is 0 for some items even when a floor exists.          // ← KEY FIX
-        //    We do NOT distinguish NYP vs fixed — it makes no difference here.   // ← KEY FIX
-        //    span.buyItemNyp is NOT used — it proved unreliable as a signal.     // ← KEY FIX
+        // 3. Read minimum price from data-tralbum.
+        //    minimum_price_nonzero is the reliable floor for all item types.
+        //    If null/absent, the item is genuinely free (price stays '0').
         var price = '0';
-        var isFreeRelease = false;
-
         try {
             var scriptEl = document.querySelector('script[data-tralbum]');
             if (scriptEl) {
                 var tralbum = JSON.parse(scriptEl.getAttribute('data-tralbum'));
                 var current = tralbum && tralbum.current;
                 if (current) {
-                    var nonzero = parseFloat(current.minimum_price_nonzero);
+                    var nonzero  = parseFloat(current.minimum_price_nonzero);
                     var minprice = parseFloat(current.minimum_price);
-
-                    if (!isNaN(nonzero) && nonzero > 0) {
-                        price = nonzero.toFixed(2);          // most reliable field
-                    } else if (!isNaN(minprice) && minprice > 0) {
-                        price = minprice.toFixed(2);         // fallback
-                    } else {
-                        isFreeRelease = true;                // genuinely free / true NYP-no-minimum
-                    }
+                    if (!isNaN(nonzero)  && nonzero  > 0) price = nonzero.toFixed(2);
+                    else if (!isNaN(minprice) && minprice > 0) price = minprice.toFixed(2);
                 }
             }
-        } catch (e) {
-            console.warn('[BC-Cart] data-tralbum parse error:', e);
-        }
+        } catch (e) { console.warn('[BC-Cart] data-tralbum error:', e); }
 
-        // 4. Find and click the compound buy button scoped to h4.compound-button
-        //    inside digitalItem — this is button #1 ("Buy Digital Album") and
-        //    naturally excludes the h3 title button (#0) and gift button (#2).
+        // 4. Find the "Buy Digital Album" button — scoped to h4.compound-button
+        //    inside digitalItem. This is button #1 of three; the h4 scope
+        //    excludes both the h3 title button (#0) and the gift button (#2).
         var compoundH4 = digitalItem.querySelector('h4.compound-button, h4.ft.compound-button');
         var buyBtn     = compoundH4 ? compoundH4.querySelector('button') : null;
+        if (!buyBtn) { showBanner('⚠️ Buy button not found — skipping.', '#e67e22'); advance(); return; }
 
-        if (!buyBtn) {
-            showBanner('⚠️ Buy button not found — skipping.', '#e67e22');
-            advance(); return;
-        }
-
-        // 5. Handle genuinely free releases — the modal shows a direct download
-        //    link instead of a price input; no price entry needed.
-        if (isFreeRelease) {
-            showBanner('📥 Free release: "' + title + '"');
-            buyBtn.click();
-            // Wait for the free download link and click it
-            try {
-                await waitForElement('a.download-panel-free-download-link', 8000);
-                var freeLink = document.querySelector('a.download-panel-free-download-link');
-                if (freeLink) freeLink.click();
-            } catch (_) {}
-            setTimeout(advance, ADVANCE_DELAY);
-            return;
-        }
-
-        // 6. Open the price modal
+        // 5. Open the price modal
         showBanner('🛒 Opening modal for "' + title + '"…');
         buyBtn.click();
 
-        // 7. Wait for the price input
+        // 6. Wait for #userPrice
         var priceInput;
         try { priceInput = await waitForElement('#userPrice'); }
         catch (_) { showBanner('⚠️ Price input did not appear — skipping.', '#e67e22'); advance(); return; }
 
-        // Short settle pause
         await wait(300);
 
-        // 8. Set the price using the React-compatible native prototype setter.   // ← KEY FIX
-        //    This is the ONLY approach that updates React's internal state,       // ← KEY FIX
-        //    which is required for the checkout button to become active.          // ← KEY FIX
+        // 7. Set the price using the Knockout-correct event sequence:            // ← KEY FIX
+        //    focus → set value → 'input' event → blur                           // ← KEY FIX
+        //    'blur' triggers Knockout's validate_display_price(), which makes    // ← KEY FIX
+        //    #downloadButtons_download visible when the price is valid.          // ← KEY FIX
         showBanner('💰 Entering ' + price + ' for "' + title + '" (' + queue.length + ' left after this)');
-        setReactInputValue(priceInput, price);
+        setKnockoutInputValue(priceInput, price);
 
-        // Wait for React to re-render and enable the checkout button
-        await wait(700);
-
-        // 9. Click the checkout button
-        var checkoutBtn = document.querySelector('#downloadButtons_download button.download-panel-checkout-button');
-        if (!checkoutBtn) {
-            // Fallback without the parent ID constraint
-            checkoutBtn = document.querySelector('button.download-panel-checkout-button');
+        // 8. Wait for #downloadButtons_download to become visible.               // ← KEY FIX
+        //    Only once it is visible is the "Download Now" button inside         // ← KEY FIX
+        //    it clickable. We observe its style attribute for the change.        // ← KEY FIX
+        var checkoutContainer;
+        try {
+            checkoutContainer = await waitForCheckoutVisible(6000);
+        } catch (_) {
+            showBanner('⚠️ Checkout container did not appear — skipping.', '#e67e22');
+            advance(); return;
         }
 
+        // 9. Click the "Download Now" button SCOPED to #downloadButtons_download.// ← KEY FIX
+        //    There are two button.download-panel-checkout-button elements on the  // ← KEY FIX
+        //    page; a global querySelector hits "OK" (the wrong one) first.       // ← KEY FIX
+        //    Scoping to the container gives us "Download Now" — the correct one. // ← KEY FIX
+        var checkoutBtn = checkoutContainer.querySelector('button.download-panel-checkout-button');
         if (checkoutBtn) {
-            showBanner('🛒 Clicking Add to Cart for "' + title + '"…');
+            showBanner('🛒 Clicking "Download Now" for "' + title + '"…');
             checkoutBtn.click();
         } else {
-            showBanner('⚠️ Checkout button not found — skipping.', '#e67e22');
+            // Free path: no price input shown, free download link instead
+            var freeLink = document.querySelector('a.download-panel-free-download-link');
+            if (freeLink) {
+                showBanner('📥 Free — clicking download link for "' + title + '"…');
+                freeLink.click();
+            } else {
+                showBanner('⚠️ No checkout button or free link found — skipping.', '#e67e22');
+            }
         }
 
         setTimeout(advance, ADVANCE_DELAY);
