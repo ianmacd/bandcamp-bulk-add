@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      7.65
+// @version      7.66
 // @description  Queues every digital release on a Bandcamp /music page and POSTs
 //               each directly to the Bandcamp cart API — no modal interaction
 //               except for NYP releases, where the modal is opened briefly to
@@ -33,17 +33,19 @@
 //               "this and N following" link per grid:
 //               "🛒 Add [just this], [this and N following <label> items], or
 //               [this and M following <artist> items] to cart".
-//               The label grid is that of the "More from <Label>"
+//               The label grid is that of the "more from <Label>"
 //               (.back-to-label-link) anchor; the artist grid is that of the
-//               page's own "discography" link (the artist's host). When the page
-//               has no label back-link, or both grids are the same, there is a
-//               single grid and the wording is the generic "this and N
-//               following items". The first link adds just this release (it
-//               does not need a grid). Each following link queues the current
-//               release plus all following ones in that grid, and shows "…" in
-//               place of N until its grid has loaded; it reads "1 following
-//               item" when only one follows. A link whose grid does not contain
-//               this release, or has nothing after it, is removed. When no link
+//               page's own "discography" link. A grid is offered only if the
+//               page links to it. When only one of the two links exists, or
+//               both lead to the same grid, there is a single grid and the
+//               wording is the generic "this and N following items". When the
+//               page has neither link, the page's own host is used, as before
+//               v7.65. The first link adds just this release (it does not need
+//               a grid). Each following link queues the current release plus
+//               all following ones in that grid, and shows "…" in place of N
+//               until its grid has loaded; it reads "1 following item" when
+//               only one follows. A link whose grid does not contain this
+//               release, or has nothing after it, is removed. When no link
 //               remains, the sentence becomes "🛒 Add [this release] to cart".
 //               If a grid cannot be used because the current release is not in
 //               it (or it cannot be read), an amber note explains why. When the
@@ -165,7 +167,21 @@
 //               grid (back-link) and for the artist's own grid (the page's
 //               "discography" link), each worded with the name taken from the
 //               page (see getGridSources). The grid cache now holds several
-//               grids at once (new storage key), one entry per /music URL.
+//               grids at once (new storage key), one entry per /music URL. A
+//               grid is offered only if the page links to it. The label name
+//               is the text after the line break in the back-link, so the
+//               lead-in ("more from", "back to") is never included. The
+//               sentence is set in 12px.
+//               v7.66: fixed a run starting by itself. A one-release run left
+//               its marker (bc_cart_active) in the tab until the hand-off
+//               delay had passed; leaving the page earlier (for example with
+//               Back) meant that the next release page found the marker and
+//               added its release unasked. Now (1) a run that ends on its own
+//               page is never marked active, and (2) an album/track page
+//               continues a run only when the previous page handed it over
+//               (bc_cart_next names this page); otherwise it offers to resume
+//               if releases are still queued, or discards the stale state
+//               without starting anything. Phase 2b's errors are now logged.
 // @author       You
 // @match        *://*.bandcamp.com/music
 // @match        *://*.bandcamp.com/album/*
@@ -266,7 +282,7 @@
     // ── Logging ──────────────────────────────────────────────────────────────────
 
     function log(msg) {
-        console.log('[BC-Cart v7.65] ' + msg);
+        console.log('[BC-Cart v7.66] ' + msg);
         // Remember why the in-place side-cart update failed (shown after a
         // fallback reload).
         var m = /^(?:updateSideCartInPlace: |refreshSideCart: the in-place update threw: )(.*)$/.exec(msg);
@@ -915,7 +931,7 @@
     // ── Music-page URL resolver ──────────────────────────────────────────────────
     //
     // getMusicPageUrl gives the grid used by the previous/next buttons: the
-    // label's when the page has a "More from <Label>" back-link, otherwise the
+    // label's when the page has a "more from <Label>" back-link, otherwise the
     // page's own host. (The "this and following" links use getGridSources.)
 
     function getMusicPageUrl() {
@@ -934,36 +950,53 @@
     // ── Grid sources for the "this and following" links ──────────────────────────
     //
     // A release can belong to several discographies: a label's (the page's
-    // "more from <Label>" back-link) and the artist's own (the page's
-    // "discography" link, which points at the artist's /music). This returns
-    // the distinct grids to offer, label first:
+    // back-link, "more from <Label>" or "back to <Label>") and the artist's own
+    // (the page's "discography" link, which points at the artist's /music).
+    // getGridSources returns the distinct grids to offer, label first:
     //
     //   [ { kind: 'label',  name: 'Morr Music',  url: 'https://morrmusic.bandcamp.com/music' },
     //     { kind: 'artist', name: 'Tenniscoats', url: 'https://tenniscoats.bandcamp.com/music' } ]
     //
-    // When there is no label back-link, or the two grids are the same, there is
-    // one entry { kind: 'only', name: '', url } and the wording stays generic.
-    //
-    // The markup of the name elements has not been seen, so the readers below
-    // are deliberately forgiving, and the elements are logged.
+    // A grid is offered only if the page links to it. When only one link
+    // exists, or both lead to the same grid, there is one entry
+    // { kind: 'only', name: '', url } and the wording stays generic. When the
+    // page has neither link, the page's own host is used.
 
-    // "← more from Morr Music" (possibly spread over several lines) → "Morr Music".
+    // The label's name from the back-link. The markup is
+    //   ← <span class="back-link-text">more from<br>A Colourful Storm</span>
+    // and the lead-in varies ("more from", "back to"), so the name is the text
+    // after the last line break. A <br> has no text of its own, so each one is
+    // first turned into a newline. If there is no line break, a known lead-in
+    // phrase is removed instead.
     function readLabelName(a) {
-        var raw = a.textContent.replace(/\s+/g, ' ').trim();
-        var name = raw.replace(/^[^A-Za-z0-9]*more from\s+/i, '').trim();
-        if (name === raw) name = raw.replace(/^[^\p{L}\p{N}]+/u, '').trim();
+        var span = a.querySelector('.back-link-text') || a;
+        var c = span.cloneNode(true);
+        Array.from(c.querySelectorAll('br')).forEach(function (br) {
+            br.replaceWith('\n');
+        });
+        var lines = c.textContent.split('\n')
+            .map(function (l) { return l.replace(/\s+/g, ' ').trim(); })
+            .filter(Boolean);
+        var raw  = lines.join(' ');
+        var name;
+        if (lines.length > 1) {
+            name = lines[lines.length - 1];
+        } else {
+            name = raw.replace(
+                /^[^\p{L}\p{N}]*(?:more\s+(?:from|by)|back\s+to|visit|from)\s+/iu, ''
+            ).trim();
+            if (name === raw) name = raw.replace(/^[^\p{L}\p{N}]+/u, '').trim();
+        }
         log('readLabelName: "' + raw + '" → "' + name + '"');
         return name;
     }
 
-    // The artist's name from <p id="band-name-location"> (the name is the
-    // first element, "Tokyo, Japan" or similar follows it).
+    // The artist's name from <p id="band-name-location">
+    // (<span class="title">Tenniscoats</span> <span class="location …">).
     function readArtistName() {
         var p = document.getElementById('band-name-location');
         var name = '';
         if (p) {
-            log('readArtistName: #band-name-location HTML: ' +
-                p.outerHTML.replace(/\s+/g, ' ').substring(0, 500));
             var t = p.querySelector('.title') || p.firstElementChild;
             name = (t ? t.textContent : p.textContent).replace(/\s+/g, ' ').trim();
         } else {
@@ -971,19 +1004,18 @@
         }
         if (!name) {
             var og = document.querySelector('meta[property="og:site_name"]');
-            if (og && og.content) {
-                name = og.content.trim();
-                log('readArtistName: using og:site_name');
-            }
+            if (og && og.content) name = og.content.trim();
         }
         log('readArtistName: "' + name + '"');
         return name;
     }
 
-    // The page's own link to the discography (text "discography", path /music),
-    // as an absolute /music URL. Falls back to this page's host.
+    // The page's own link to the artist's discography: an anchor whose text is
+    // "discography" and whose path is /music. Returns an absolute /music URL,
+    // or '' when the page has no such link.
     function findArtistMusicUrl() {
-        var hit = Array.from(document.querySelectorAll('a[href]')).find(function (a) {
+        var anchors = Array.from(document.querySelectorAll('a[href]'));
+        var hit = anchors.find(function (a) {
             if (!/^\s*discography\s*$/i.test(a.textContent)) return false;
             try {
                 return new URL(a.getAttribute('href'), location.href)
@@ -995,8 +1027,16 @@
             log('findArtistMusicUrl: "discography" link → ' + u);
             return u;
         }
-        log('findArtistMusicUrl: no "discography" link; using ' + location.origin + '/music');
-        return location.origin + '/music';
+        // Diagnostic: what did the page offer that looked close?
+        var near = anchors.filter(function (a) {
+            return /discograph/i.test(a.textContent) ||
+                   /\/music\/?$/.test(a.getAttribute('href') || '');
+        }).map(function (a) {
+            return a.outerHTML.replace(/\s+/g, ' ').substring(0, 200);
+        });
+        log('findArtistMusicUrl: no "discography" link on the page (' + anchors.length +
+            ' anchors; near matches: ' + JSON.stringify(near) + ')');
+        return '';
     }
 
     function getGridSources() {
@@ -1010,16 +1050,22 @@
                     labelLink.outerHTML.replace(/\s+/g, ' ').substring(0, 400));
             } catch (_) { labelUrl = ''; }
         }
-        var artistUrl = findArtistMusicUrl();
+
+        var artistUrl = findArtistMusicUrl();   // called exactly once; '' if absent
 
         var sources;
-        if (labelUrl && labelUrl !== artistUrl) {
+        if (labelUrl && artistUrl && labelUrl !== artistUrl) {
+            // Both links exist and lead to different grids.
             sources = [
-                { kind: 'label',  name: labelName || 'label',   url: labelUrl },
+                { kind: 'label',  name: labelName || 'label',         url: labelUrl },
                 { kind: 'artist', name: readArtistName() || 'artist', url: artistUrl },
             ];
+        } else if (labelUrl || artistUrl) {
+            // Only one link exists, or both lead to the same grid.
+            sources = [{ kind: 'only', name: '', url: artistUrl || labelUrl }];
         } else {
-            sources = [{ kind: 'only', name: '', url: artistUrl }];
+            // Neither link exists: use this page's own host, as before v7.65.
+            sources = [{ kind: 'only', name: '', url: location.origin + '/music' }];
         }
         log('getGridSources: ' + sources.map(function (s) {
             return s.kind + ' "' + s.name + '" ' + s.url;
@@ -2275,20 +2321,39 @@
     var reloadRestore = takeReloadRestore();
 
     // ── Phase 2a: queue mode ─────────────────────────────────────────────────────
+    //
+    // A run is continued here only when the previous page handed it over: every
+    // genuine hand-off sets NEXT_KEY to the page being opened. If the marker is
+    // there but NEXT_KEY does not name this page, the previous page was left
+    // before it handed on (for example with Back). Then the user is asked
+    // whether to resume if releases are still queued; if none are, the stale
+    // state is discarded and nothing is started.
 
     if (stGet(ACTIVE_KEY, '') === '1') {
 
         var currentUrl   = normaliseUrl(location.href);
         var expectedNext = stGet(NEXT_KEY, '');
 
-        if (expectedNext && normaliseUrl(expectedNext) !== currentUrl) {
-            var queue0;
-            try { queue0 = JSON.parse(stGet(QUEUE_KEY, '[]')); }
-            catch (_) { queue0 = []; }
-            var remaining0 = queue0.length;
-            var total0     = parseInt(stGet(TOTAL_KEY, 0), 10) || remaining0;
+        // A genuine hand-off always sets NEXT_KEY to the page being opened.
+        if (expectedNext && normaliseUrl(expectedNext) === currentUrl) {
+            stDel(NEXT_KEY);
+            runQueueMode();
+            return;
+        }
 
-            log('Resume prompt: expected "' + expectedNext +
+        // Otherwise the previous page was left before it handed on.
+        var queue0;
+        try { queue0 = JSON.parse(stGet(QUEUE_KEY, '[]')); }
+        catch (_) { queue0 = []; }
+        var remaining0 = queue0.length;
+        var total0     = parseInt(stGet(TOTAL_KEY, 0), 10) || remaining0;
+
+        if (!remaining0) {
+            // Nothing left to resume: never start anything unasked.
+            log('Stale run state with nothing queued: discarded.');
+            clearQueueState();
+        } else {
+            log('Resume prompt: expected "' + (expectedNext || '(none)') +
                 '" but landed on "' + currentUrl + '" — ' +
                 remaining0 + ' release(s) remaining in queue.');
 
@@ -2310,10 +2375,6 @@
                 runQueueMode();
                 return;
             }
-        } else {
-            stDel(NEXT_KEY);
-            runQueueMode();
-            return;
         }
     }
 
@@ -2379,6 +2440,9 @@
     //     sentence reads "Add [this release] to cart".
     //   - Once a link is clicked, the sentence is replaced by a status line,
     //     which is updated with the outcome when this page's work is finished.
+    //   - A run that ends on this page (a single release) is not marked active:
+    //     there is no hand-off to protect, and a marker left behind by leaving
+    //     early would start a run on the next page opened.
     //   - When a run that added something on this page finishes here, the side
     //     cart is updated in place (see refreshSideCart). Only if that fails is
     //     the page reloaded; the status line is then saved and put back, so
@@ -2399,7 +2463,7 @@
         row.id = 'bc-bulk-actions';
         Object.assign(row.style, {
             margin:     '10px 0 4px 0',
-            fontSize:   '14px',
+            fontSize:   '12px',
             lineHeight: '1.7',
         });
 
@@ -2647,7 +2711,10 @@
             var runTotal = queueRest.length + 1;
 
             stSet(QUEUE_KEY,  JSON.stringify(queueRest));
-            stSet(ACTIVE_KEY, '1');
+            // Only a run that moves on to other pages needs to be marked active.
+            // A one-release run ends on this page, and a marker left behind by
+            // leaving early would start a run on the next page opened.
+            if (queueRest.length) stSet(ACTIVE_KEY, '1');
             stSet(TOTAL_KEY,  runTotal);
             resetCartTracking();
             resetStats();
@@ -2737,8 +2804,9 @@
                 '🛒 Add This + All Following ' + (s.name ? s.name + ' ' : '') + 'Releases to Cart',
                 function () { runFollowing(s); });
         });
-    }).catch(function () {
-        // No buyItem — not a purchasable page.
+    }).catch(function (e) {
+        // Also reached on pages with no buy item (a timeout), so say which.
+        log('Phase 2b: not set up: ' + (e && e.stack ? e.stack : e));
     });
 
     }   // end of main
