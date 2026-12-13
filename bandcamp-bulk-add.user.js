@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      5.5
+// @version      5.6
 // @description  Queues every digital release on a Bandcamp /music page and adds
 //               each to the cart at the correct minimum price.
 //               Requires AdGuard Popup Blocker to be disabled for bandcamp.com.
@@ -25,7 +25,7 @@
 
     const path = location.pathname.replace(/\/$/, '');
 
-    function log(msg) { console.log('[BC-Cart v5.5] ' + msg); }
+    function log(msg) { console.log('[BC-Cart v5.6] ' + msg); }
     function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
 
     function waitForElement(selector, timeoutMs) {
@@ -42,9 +42,6 @@
         });
     }
 
-    // KEY FIX v5.5: observe the CONTAINER itself for style changes,            // ← FIX
-    // not document.body. The MutationObserver with attributeFilter=['style']   // ← FIX
-    // on document.body does NOT fire when a CHILD element's style changes.     // ← FIX
     function waitForCheckoutVisible(timeoutMs) {
         timeoutMs = timeoutMs || 8000;
         return new Promise(function (resolve, reject) {
@@ -52,8 +49,7 @@
             if (!c) { reject(new Error('No #downloadButtons_download')); return; }
             log('Step 8: container display="' + c.style.display + '"');
             if (c.style.display !== 'none') { log('Step 8: already visible.'); resolve(c); return; }
-
-            // Watch the container itself
+            // Observe the container itself (not document.body) for style changes
             var obs = new MutationObserver(function () {
                 var c = document.querySelector('#downloadButtons_download');
                 if (!c) { obs.disconnect(); reject(new Error('Container left DOM')); return; }
@@ -63,8 +59,7 @@
                     obs.disconnect(); resolve(c);
                 }
             });
-            obs.observe(c, { attributes: true, attributeFilter: ['style'] });    // ← FIX
-
+            obs.observe(c, { attributes: true, attributeFilter: ['style'] });
             setTimeout(function () {
                 obs.disconnect();
                 var c = document.querySelector('#downloadButtons_download');
@@ -94,23 +89,16 @@
         log(msg);
     }
 
-    // Inject a <script> into the PAGE's own JS context.
-    // This gives us access to window.ko (tko), which the sandbox cannot see.
-    // KEY FIX v5.5 (carried from v5.3):                                        // ← FIX
-    // ALWAYS write user_price observable BEFORE calling validate_display_price. // ← FIX
-    // In v5.2, user_price was only written if found on the same object as       // ← FIX
-    // validate_display_price — it was not, so it was never written. When        // ← FIX
-    // validate_display_price() ran it read an empty observable and kept the     // ← FIX
-    // container hidden. This is confirmed by userPriceWritten:false in v5.2.   // ← FIX
     function injectPageContextHelper() {
         if (document.getElementById('bc-cart-helper')) return;
         var script = document.createElement('script');
         script.id = 'bc-cart-helper';
+        // Built as array to avoid any template-literal nesting issues
         script.textContent = [
             '(function() {',
             '  window.addEventListener("bc-cart-set-price", function(e) {',
             '    var price = parseFloat(e.detail.price);',
-            '    var result = { ok: false, method: "none", userPriceWritten: false, vmFunctions: "", detail: "" };',
+            '    var result = { ok: false, method: "none", userPriceWritten: false, detail: "" };',
             '    try {',
             '      var input = document.querySelector("#userPrice");',
             '      if (!input) {',
@@ -118,9 +106,9 @@
             '        return;',
             '      }',
             '      input.value = price.toFixed(2);',
+            '      var validated = false;',
             '      if (window.ko) {',
             '        var node = input;',
-            '        var validated = false;',
             '        while (node && !validated) {',
             '          try {',
             '            var ctx = window.ko.contextFor(node);',
@@ -133,24 +121,19 @@
             '              for (var i = 0; i < targets.length; i++) {',
             '                var vm = targets[i].vm;',
             '                if (!vm) continue;',
-            '                if (node === input && i === 0) {',
-            '                  try { result.vmFunctions = Object.keys(vm).filter(function(k){ return typeof vm[k] === "function"; }).join(","); } catch(ex) {}',
-            '                }',
-            '                // ALWAYS write user_price first, independently     ',
-            '                if (typeof vm.user_price === "function") {',
-            '                  vm.user_price(price);',
+            // KEY FIX: observable is userPrice (camelCase), not user_price
+            '                if (typeof vm.userPrice === "function") {',         // ← FIX
+            '                  vm.userPrice(price);',                            // ← FIX
             '                  result.userPriceWritten = true;',
-            '                  result.detail += "user_price(" + price + ") on " + targets[i].label + "; ";',
+            '                  result.detail += "userPrice(" + price + ") written on " + targets[i].label + "; ";',
             '                }',
             '                if (typeof vm.validate_display_price === "function") {',
             '                  vm.validate_display_price();',
             '                  validated = true;',
             '                  result.ok = true;',
             '                  result.method = "ko.contextFor depth=" + i;',
-            '                  result.detail += "validate_display_price() called; ";',
-            '                  // Log container state immediately after call',
             '                  var c = document.querySelector("#downloadButtons_download");',
-            '                  result.detail += "container display=" + (c ? c.style.display : "GONE") + "; ";',
+            '                  result.detail += "validate_display_price() called; container=" + (c ? c.style.display : "GONE") + "; ";',
             '                  break;',
             '                }',
             '              }',
@@ -165,39 +148,36 @@
             '            try {',
             '              var d = window.ko.dataFor(allBound[j]);',
             '              if (!d) continue;',
-            '              if (typeof d.user_price === "function") {',
-            '                d.user_price(price);',
+            '              if (typeof d.userPrice === "function") {',             // ← FIX
+            '                d.userPrice(price);',                               // ← FIX
             '                result.userPriceWritten = true;',
-            '                result.detail += "user_price (broad j=" + j + "); ";',
+            '                result.detail += "userPrice written (broad j=" + j + "); ";',
             '              }',
             '              if (typeof d.validate_display_price === "function") {',
             '                d.validate_display_price();',
             '                validated = true;',
             '                result.ok = true;',
             '                result.method = "ko.dataFor broad j=" + j;',
-            '                var c = document.querySelector("#downloadButtons_download");',
-            '                result.detail += "validate_display_price() called; container=" + (c ? c.style.display : "GONE") + "; ";',
+            '                var c2 = document.querySelector("#downloadButtons_download");',
+            '                result.detail += "validate_display_price() called; container=" + (c2 ? c2.style.display : "GONE") + "; ";',
             '                break;',
             '              }',
             '            } catch(ex) {}',
             '          }',
             '        }',
-            '        if (!validated) {',
-            '          input.dispatchEvent(new Event("input",  { bubbles: true }));',
-            '          input.dispatchEvent(new Event("change", { bubbles: true }));',
-            '          result.method = "event fallback";',
-            '          result.detail += "event fallback; ";',
-            '        }',
             '      } else {',
             '        result.detail = "window.ko not found";',
+            '      }',
+            '      if (!validated) {',
             '        input.dispatchEvent(new Event("input",  { bubbles: true }));',
             '        input.dispatchEvent(new Event("change", { bubbles: true }));',
-            '        result.method = "event fallback (no ko)";',
+            '        result.method = "event fallback";',
+            '        result.detail += "event fallback used; ";',
             '      }',
             '    } catch(err) { result.error = err.toString(); }',
             '    window.dispatchEvent(new CustomEvent("bc-cart-price-result", { detail: result }));',
             '  });',
-            '  console.log("[BC-Cart page-context v5.5] helper ready.");',
+            '  console.log("[BC-Cart page-context v5.6] helper ready.");',
             '})();'
         ].join('\n');
         document.head.appendChild(script);
