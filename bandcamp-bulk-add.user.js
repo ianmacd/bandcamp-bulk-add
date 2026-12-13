@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      7.54
+// @version      7.55
 // @description  Queues every digital release on a Bandcamp /music page and POSTs
 //               each directly to the Bandcamp cart API — no modal interaction
 //               except for NYP releases, where the modal is opened briefly to
@@ -34,7 +34,8 @@
 //               artist's own host — then queues the current release plus all
 //               following ones. If the current release is not in that grid (or
 //               the grid cannot be read), only the first link is offered, with
-//               an amber note explaining why.
+//               an amber note explaining why. When the work on this page is
+//               finished, the line reports the outcome.
 //               Grid URLs are read by merging server-rendered <li> anchors
 //               (first ~16, in correct grid order) with the data-client-items
 //               JSON attribute on <ol#music-grid> (remaining releases).
@@ -86,6 +87,10 @@
 //               replaced by one sentence with two links: "only this" (works
 //               at once, without the grid) and "this and the n following
 //               releases". Two menu commands match the two links.
+//               v7.55: "only this" no longer pauses or shows the floating
+//               discography warning (the page's own offer is visible beside
+//               the link); the sentence is replaced by an outcome message
+//               when the work on the page is finished.
 // @author       You
 // @match        *://*.bandcamp.com/music
 // @match        *://*.bandcamp.com/album/*
@@ -147,13 +152,17 @@
 
     // ── Logging ──────────────────────────────────────────────────────────────────
 
-    function log(msg) { console.log('[BC-Cart v7.54] ' + msg); }
+    function log(msg) { console.log('[BC-Cart v7.55] ' + msg); }
     function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
 
     // ── Stat helpers ─────────────────────────────────────────────────────────────
 
     function incStat(key) {
         GM_setValue(key, (parseInt(GM_getValue(key, 0), 10) || 0) + 1);
+    }
+
+    function getStat(key) {
+        return parseInt(GM_getValue(key, 0), 10) || 0;
     }
 
     function resetStats() {
@@ -171,11 +180,11 @@
     }
 
     function buildSummary() {
-        var added  = parseInt(GM_getValue(STAT_ADDED,  0), 10) || 0;
-        var owned  = parseInt(GM_getValue(STAT_OWNED,  0), 10) || 0;
-        var free   = parseInt(GM_getValue(STAT_FREE,   0), 10) || 0;
-        var nodig  = parseInt(GM_getValue(STAT_NODIG,  0), 10) || 0;
-        var failed = parseInt(GM_getValue(STAT_FAILED, 0), 10) || 0;
+        var added  = getStat(STAT_ADDED);
+        var owned  = getStat(STAT_OWNED);
+        var free   = getStat(STAT_FREE);
+        var nodig  = getStat(STAT_NODIG);
+        var failed = getStat(STAT_FAILED);
         var parts  = [];
         parts.push(added + ' added');
         if (owned)  parts.push(owned  + ' already owned');
@@ -495,7 +504,8 @@
     // Shows the warning for this page. On the first discography page of a run
     // it also pauses for DISCOG_PAUSE_MS (counting down, with a "Continue now"
     // button) so that the user has time to press Abort. Later pages in the same
-    // run show the warning without pausing.
+    // run show the warning without pausing. (Not used for a deliberate
+    // single-release add: see processPage.)
     async function discographyCheck(offer) {
         var first = GM_getValue(DISCOG_KEY, '') !== '1';
         GM_setValue(DISCOG_KEY, '1');
@@ -1360,6 +1370,12 @@
     }
 
     // ── Core page processor ──────────────────────────────────────────────────────
+    //
+    // progress = { idx, total, singleAdd }. singleAdd is true when the user
+    // chose "only this": the discography warning box and its pause are then
+    // skipped, because the page's own offer is visible beside the link.
+    // The function resolves once this page has been handled (the hand-off to
+    // the next release, if any, is only scheduled at that point).
 
     async function processPage(queue, advance, progress) {
 
@@ -1444,11 +1460,16 @@
         if (aborted) { hideAbortButton(); return; }
 
         // Full-discography warning (and, on the first such page of a run, a
-        // pause that gives the user time to abort).
-        var discogOffer = readDiscographyOffer();
-        if (discogOffer) {
-            await discographyCheck(discogOffer);
-            if (aborted) { hideAbortButton(); return; }
+        // pause that gives the user time to abort). Skipped for a deliberate
+        // single add: the page's own offer is already on view beside the link.
+        if (progress && progress.singleAdd) {
+            log('Discography check skipped: single add chosen by the user');
+        } else {
+            var discogOffer = readDiscographyOffer();
+            if (discogOffer) {
+                await discographyCheck(discogOffer);
+                if (aborted) { hideAbortButton(); return; }
+            }
         }
 
         var progressStr = (progress && progress.total > 1)
@@ -1655,6 +1676,8 @@
     //     grid unreadable) the second link is removed and the first reads
     //     "this release". When the release is not in the grid, or the grid
     //     cannot be read, an amber note says so.
+    //   - Once a link is clicked, the sentence is replaced by a status line,
+    //     which is updated with the outcome when this page's work is finished.
 
     waitForElement('li.buyItem').then(function () {
         var digitalItem = findDigitalItem();
@@ -1777,18 +1800,19 @@
 
         // ── Prefetch the grid, to size the second link ──
         loadGrid(musicUrl, normaliseUrl(location.href), function (allUrls) {
+            if (started) return;   // the user chose "only this" before the grid arrived
+
             cachedUrls = allUrls || [];
 
             var idx = cachedUrls.indexOf(normaliseUrl(location.href));
 
             if (idx < 0) {
-                singleReason = describeSingleReason(cachedUrls);
+                var reason = describeSingleReason(cachedUrls);
                 log('Phase 2b prefetch: current release not found (grid size ' +
                     cachedUrls.length + ') → only-this layout');
                 showOnlyThisLayout();
                 showNote('Only this release can be added from this page because ' +
-                         singleReason + '.');
-                singleReason = null;   // the user has not chosen a run yet
+                         reason + '.');
                 return;
             }
 
@@ -1809,6 +1833,40 @@
                 ' after it in the grid to the cart.');
         });
 
+        // ── Status line ──
+
+        function setRowStatus(text) {
+            row.textContent   = text;
+            row.style.opacity = '1';
+        }
+
+        // Called when processPage has finished with this page. "remaining" is
+        // the number of releases still queued after this one.
+        function reportOutcome(remaining) {
+            if (aborted) {
+                setRowStatus('⛔ Stopped — see the message at the foot of the page.');
+                return;
+            }
+            if (remaining > 0) {
+                setRowStatus('⏳ This release is done. Moving on to the remaining ' +
+                             remaining + '…');
+                return;
+            }
+            // Single release: the statistics still hold this page's result,
+            // because they are cleared only after the hand-off delay.
+            if (getStat(STAT_ADDED)) {
+                setRowStatus('✅ Added to the cart.');
+            } else if (getStat(STAT_OWNED)) {
+                setRowStatus('❤️ Already owned — nothing was added.');
+            } else if (getStat(STAT_FREE)) {
+                setRowStatus('🎁 Free e-mail download — not added to the cart.');
+            } else if (getStat(STAT_NODIG)) {
+                setRowStatus('ℹ️ No digital option — nothing was added.');
+            } else {
+                setRowStatus('⚠️ Not added — see the message at the foot of the page.');
+            }
+        }
+
         // ── Starting a run ──
         //
         // single = true  → this release only (the user's explicit choice).
@@ -1819,7 +1877,7 @@
             if (started) return;
             started = true;
 
-            row.textContent = '⏳ Working… progress is shown at the foot of the page.';
+            setRowStatus('⏳ Working… progress is shown at the foot of the page.');
             row.style.opacity = '0.8';
 
             var currentUrl = normaliseUrl(location.href);
@@ -1887,7 +1945,13 @@
                 }, 500);
             }
 
-            processPage(queueRest, advanceFromHere, { idx: 1, total: runTotal });
+            processPage(queueRest, advanceFromHere,
+                        { idx: 1, total: runTotal, singleAdd: single })
+                .then(function () { reportOutcome(queueRest.length); })
+                .catch(function (e) {
+                    log('Phase 2b: processPage threw: ' + e);
+                    setRowStatus('⚠️ Something went wrong — see the browser console.');
+                });
         }
 
         function runOnlyThis() {
