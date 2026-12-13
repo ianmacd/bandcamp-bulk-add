@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      7.34
+// @version      7.35
 // @description  Queues every digital release on a Bandcamp /music page and POSTs
 //               each directly to the Bandcamp cart API — no modal interaction
 //               except for NYP releases, where the modal is opened briefly to
@@ -29,8 +29,9 @@
 //               The delay between releases is adjustable via the Tampermonkey
 //               menu (persisted with GM_setValue).
 //               If the browser is closed or navigates away mid-queue, a resume
-//               prompt is shown on the next album/track page load offering to
-//               continue or discard the interrupted queue.
+//               prompt is shown on the next album/track page load.
+//               A summary banner at the end shows counts of added, already
+//               owned, no digital option, and failed releases.
 // @author       You
 // @match        *://*.bandcamp.com/music
 // @match        *://*.bandcamp.com/album/*
@@ -56,6 +57,12 @@
     const DELAY_KEY     = 'bc_cart_delay';   // per-session delay override (ms)
     const DELAY_DEFAULT = 1500;              // fallback when no override is set
 
+    // Run-summary counters (persist across page navigations via GM_setValue).
+    const STAT_ADDED  = 'bc_stat_added';    // successfully added to cart
+    const STAT_OWNED  = 'bc_stat_owned';    // already owned
+    const STAT_NODIG  = 'bc_stat_nodig';    // no digital option available
+    const STAT_FAILED = 'bc_stat_failed';   // cart error or unreadable data
+
     const path = location.pathname.replace(/\/$/, '');
     const isAlbumOrTrack = /^\/(album|track)\//.test(path);
 
@@ -70,8 +77,27 @@
 
     // ── Logging ──────────────────────────────────────────────────────────────────
 
-    function log(msg) { console.log('[BC-Cart v7.34] ' + msg); }
+    function log(msg) { console.log('[BC-Cart v7.35] ' + msg); }
     function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
+
+    // ── Stat helpers ─────────────────────────────────────────────────────────────
+
+    function incStat(key) {
+        GM_setValue(key, (parseInt(GM_getValue(key, 0), 10) || 0) + 1);
+    }
+
+    function buildSummary() {
+        var added  = parseInt(GM_getValue(STAT_ADDED,  0), 10) || 0;
+        var owned  = parseInt(GM_getValue(STAT_OWNED,  0), 10) || 0;
+        var nodig  = parseInt(GM_getValue(STAT_NODIG,  0), 10) || 0;
+        var failed = parseInt(GM_getValue(STAT_FAILED, 0), 10) || 0;
+        var parts  = [];
+        parts.push(added + ' added');
+        if (owned)  parts.push(owned  + ' already owned');
+        if (nodig)  parts.push(nodig  + ' no digital option');
+        if (failed) parts.push(failed + ' failed');
+        return parts.join(', ');
+    }
 
     // ── Delay menu command ───────────────────────────────────────────────────────
 
@@ -181,14 +207,19 @@
         GM_deleteValue(ACTIVE_KEY);
         GM_deleteValue(TOTAL_KEY);
         GM_deleteValue(NEXT_KEY);
+        GM_deleteValue(STAT_ADDED);
+        GM_deleteValue(STAT_OWNED);
+        GM_deleteValue(STAT_NODIG);
+        GM_deleteValue(STAT_FAILED);
     }
 
     function abortQueue() {
         aborted = true;
+        var summary = buildSummary();
         clearQueueState();
         hideAbortButton();
-        showBanner('⛔ Aborted — queue cleared.', '#c0392b');
-        log('Queue aborted by user.');
+        showBanner('⛔ Aborted — ' + summary + '.', '#c0392b');
+        log('Queue aborted by user. Summary: ' + summary);
     }
 
     // ── Shared helpers ───────────────────────────────────────────────────────────
@@ -571,6 +602,7 @@
         log('Step 1: waiting for script[data-tralbum]…');
         try { await waitForElement('script[data-tralbum]'); }
         catch (_) {
+            incStat(STAT_FAILED);
             showBanner('⚠️ No tralbum data — skipping.', '#e67e22');
             if (advance) setTimeout(advance, getDelay());
             return;
@@ -585,6 +617,7 @@
             return t && /digital/i.test(t.textContent);
         });
         if (!digitalItem) {
+            incStat(STAT_NODIG);
             showBanner('ℹ️ No Digital option — skipping.', '#8e44ad');
             if (advance) setTimeout(advance, getDelay());
             return;
@@ -594,6 +627,7 @@
             !!digitalItem.querySelector('.own-item-icon') ||
             /you own this/i.test(digitalItem.textContent);
         if (alreadyOwned) {
+            incStat(STAT_OWNED);
             var ownedTitle = document.querySelector('h2.trackTitle') ||
                              document.querySelector('#name-section h2');
             var ownedName = ownedTitle ? ownedTitle.textContent.trim() : '(unknown)';
@@ -607,6 +641,7 @@
 
         var tb = getTralbumData();
         if (!tb || !tb.itemId || !tb.itemType) {
+            incStat(STAT_FAILED);
             log('Step 3: missing itemId or itemType');
             showBanner('⚠️ Could not read release data — skipping.', '#e67e22');
             if (advance) setTimeout(advance, getDelay());
@@ -622,6 +657,7 @@
             log('Step 4: NYP release — reading library minimum from modal…');
             var modalResult = await readModalMinPrice(digitalItem);
             if (!modalResult || modalResult.minPrice === 0) {
+                incStat(STAT_FAILED);
                 showBanner('⚠️ Could not read price for "' + tb.title +
                            '" — skipping.', '#e67e22');
                 if (advance) setTimeout(advance, getDelay());
@@ -644,6 +680,7 @@
         var result = await addToCart(tb);
 
         if (result.ok) {
+            incStat(STAT_ADDED);
             if (!displayCurrency && result.cartCurrency) {
                 displayCurrency = symbolFromIso(result.cartCurrency);
                 log('Step 5: display currency from cart response: "' + displayCurrency + '"');
@@ -651,6 +688,7 @@
             showBanner('✅ Added' + progressStr + ': "' + tb.title + '" at ' +
                        displayCurrency + tb.minPrice.toFixed(2), '#27ae60');
         } else {
+            incStat(STAT_FAILED);
             var errMsg = '';
             if (result.parsed && result.parsed.errors) {
                 try { errMsg = result.parsed.errors[0].reason; } catch (_) {}
@@ -708,10 +746,14 @@
                 if (!urls2.length) {
                     showBanner('⚠️ No releases found.', '#c0392b'); return;
                 }
-                GM_setValue(QUEUE_KEY,  JSON.stringify(urls2));
-                GM_setValue(ACTIVE_KEY, '1');
-                GM_setValue(TOTAL_KEY,  urls2.length);
-                GM_setValue(NEXT_KEY,   urls2[0]);
+                GM_setValue(QUEUE_KEY,    JSON.stringify(urls2));
+                GM_setValue(ACTIVE_KEY,   '1');
+                GM_setValue(TOTAL_KEY,    urls2.length);
+                GM_setValue(NEXT_KEY,     urls2[0]);
+                GM_setValue(STAT_ADDED,   0);
+                GM_setValue(STAT_OWNED,   0);
+                GM_setValue(STAT_NODIG,   0);
+                GM_setValue(STAT_FAILED,  0);
                 showBanner('▶ Queued ' + urls2.length + ' release(s). Starting…');
                 setTimeout(function () { location.href = urls2[0]; }, 800);
             });
@@ -727,7 +769,7 @@
 
     if (GM_getValue(ACTIVE_KEY, '') === '1') {
 
-        var currentUrl = normaliseUrl(location.href);
+        var currentUrl   = normaliseUrl(location.href);
         var expectedNext = GM_getValue(NEXT_KEY, '');
 
         // If the current page is not the URL the script intended to navigate to,
@@ -756,19 +798,14 @@
                 clearQueueState();
                 showBanner('🗑 Queue discarded.', '#7f8c8d');
                 log('User chose to discard interrupted queue.');
-                // Fall through to Phase 2b (inject the from-here button as normal).
+                // Fall through to Phase 2b.
             } else {
                 log('User chose to resume interrupted queue.');
-                // Continue into queue processing below — clear NEXT_KEY first.
                 GM_deleteValue(NEXT_KEY);
-                // Re-enter queue mode by falling through with the existing queue.
-                // We need to run the same logic as the normal queue-mode path,
-                // so we set a flag and drop into it.
                 runQueueMode();
                 return;
             }
         } else {
-            // Normal scripted navigation — clear the next-URL marker and proceed.
             GM_deleteValue(NEXT_KEY);
             runQueueMode();
             return;
@@ -791,9 +828,11 @@
         function advanceQueue() {
             if (aborted) { hideAbortButton(); return; }
             if (!queue.length) {
+                var summary = buildSummary();
                 clearQueueState();
                 hideAbortButton();
-                showBanner('✅ All releases processed!', '#27ae60');
+                showBanner('✅ Done: ' + summary + '.', '#27ae60');
+                log('Queue complete. Summary: ' + summary);
                 return;
             }
             showBanner('➡ Next release… (' + queue.length + ' remaining)');
@@ -881,10 +920,14 @@
                 var queueRest     = allUrls.slice(idx + 1);
                 var fromHereTotal = queueRest.length + 1; // +1 for the current page
 
-                GM_setValue(QUEUE_KEY,  JSON.stringify(queueRest));
-                GM_setValue(ACTIVE_KEY, '1');
-                GM_setValue(TOTAL_KEY,  fromHereTotal);
-                // No NEXT_KEY here — we are already on the first page, not navigating yet.
+                GM_setValue(QUEUE_KEY,   JSON.stringify(queueRest));
+                GM_setValue(ACTIVE_KEY,  '1');
+                GM_setValue(TOTAL_KEY,   fromHereTotal);
+                GM_setValue(STAT_ADDED,  0);
+                GM_setValue(STAT_OWNED,  0);
+                GM_setValue(STAT_NODIG,  0);
+                GM_setValue(STAT_FAILED, 0);
+                // No NEXT_KEY here — we are already on the first page.
 
                 log('Phase 2b: queued ' + queueRest.length + ' after current');
                 showBanner('▶ Processing this release + ' +
@@ -898,9 +941,11 @@
                     try { q = JSON.parse(GM_getValue(QUEUE_KEY, '[]')); }
                     catch (_) { q = []; }
                     if (!q.length) {
+                        var summary = buildSummary();
                         clearQueueState();
                         hideAbortButton();
-                        showBanner('✅ All releases processed!', '#27ae60');
+                        showBanner('✅ Done: ' + summary + '.', '#27ae60');
+                        log('Queue complete. Summary: ' + summary);
                         return;
                     }
                     showBanner('➡ Next release… (' + q.length + ' remaining)');
