@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      7.51
+// @version      7.52
 // @description  Queues every digital release on a Bandcamp /music page and POSTs
 //               each directly to the Bandcamp cart API — no modal interaction
 //               except for NYP releases, where the modal is opened briefly to
@@ -68,9 +68,16 @@
 //               sends a stale sync_num, to which the server replies with the
 //               full cart and the true sync_num, and every later reply updates
 //               the item list and sync_num. req=cart is NEVER sent: it was
-//               found to empty the cart as a side effect. The req=cart-based
-//               reader, the free-track trick and the broken req=remove loop
-//               were removed.
+//               found to empty the cart as a side effect.
+//               v7.52: full-digital-discography warning. Pages that offer a
+//               "Full Digital Discography" buy item show an amber warning
+//               (release count, discount, price) before the release is added.
+//               The first such page in a run also pauses for DISCOG_PAUSE_MS
+//               with a countdown so that the user can press Abort, empty the
+//               cart and buy the discography instead. The "from here" button
+//               shows the same offer as a note before the run is started.
+//               The digital-item finder no longer matches the discography item
+//               (its title contains "Digital").
 // @author       You
 // @match        *://*.bandcamp.com/music
 // @match        *://*.bandcamp.com/album/*
@@ -96,6 +103,7 @@
     const DELAY_KEY     = 'bc_cart_delay';
     const CARTCOUNT_KEY = 'bc_cart_count';
     const SUBTOTAL_KEY  = 'bc_cart_subtotal';
+    const DISCOG_KEY    = 'bc_cart_discog_paused';
     const DELAY_DEFAULT = 1500;
 
     const STAT_ADDED  = 'bc_stat_added';
@@ -108,6 +116,10 @@
 
     // Pause between req=del requests when emptying the cart.
     const DEL_PAUSE_MS = 200;
+
+    // How long the first discography page of a run waits before adding the
+    // release, so that the user can abort (see discographyCheck).
+    const DISCOG_PAUSE_MS = 10000;
 
     const path = location.pathname.replace(/\/$/, '');
     const isAlbumOrTrack = /^\/(album|track)\//.test(path);
@@ -123,7 +135,7 @@
 
     // ── Logging ──────────────────────────────────────────────────────────────────
 
-    function log(msg) { console.log('[BC-Cart v7.51] ' + msg); }
+    function log(msg) { console.log('[BC-Cart v7.52] ' + msg); }
     function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
 
     // ── Stat helpers ─────────────────────────────────────────────────────────────
@@ -138,6 +150,7 @@
         GM_setValue(STAT_NODIG,  0);
         GM_setValue(STAT_FAILED, 0);
         GM_setValue(STAT_FREE,   0);
+        GM_deleteValue(DISCOG_KEY);
     }
 
     function resetCartTracking() {
@@ -274,6 +287,7 @@
         GM_deleteValue(STAT_NODIG);
         GM_deleteValue(STAT_FAILED);
         GM_deleteValue(STAT_FREE);
+        GM_deleteValue(DISCOG_KEY);
     }
 
     function abortQueue() {
@@ -324,6 +338,168 @@
         if (t === 'track')   return 't';
         if (t === 'package') return 'p';
         return 'a';
+    }
+
+    // ── Buy-item finders ─────────────────────────────────────────────────────────
+    //
+    // The buy box is a list of li.buyItem entries. A page may offer, among
+    // others, "Digital Album Streaming + Download" and "Full Digital
+    // Discography". The latter's title also contains "Digital", so the digital
+    // finder must exclude it explicitly.
+
+    function buyItemTitle(li) {
+        var t = li.querySelector('.buyItemPackageTitle');
+        return t ? t.textContent : '';
+    }
+
+    function findDigitalItem() {
+        return Array.from(document.querySelectorAll('li.buyItem')).find(function (li) {
+            var t = buyItemTitle(li);
+            return /digital/i.test(t) && !/discography/i.test(t);
+        });
+    }
+
+    function findDiscographyItem() {
+        var items = Array.from(document.querySelectorAll('li.buyItem'));
+        var byTitle = items.find(function (li) {
+            return /discography/i.test(buyItemTitle(li));
+        });
+        if (byTitle) return byTitle;
+        // Fallback: the title element may use a different class.
+        return items.find(function (li) {
+            return /full digital discography/i.test(li.textContent);
+        });
+    }
+
+    // Reads the discography offer from its buy item. The markup is not known
+    // exactly, so everything is taken from the item's text. Returns null when
+    // there is no offer, or when the user already owns it.
+    function readDiscographyOffer() {
+        var item = findDiscographyItem();
+        if (!item) return null;
+
+        var text = item.textContent.replace(/\s+/g, ' ').trim();
+        var owned = !!item.querySelector('.own-item-icon') || /you own this/i.test(text);
+
+        var cm = text.match(/get all\s+(\d[\d,]*)/i) || text.match(/(\d[\d,]*)\s*releases/i);
+        var pm = text.match(/save\s*(\d+)\s*%/i) || text.match(/(\d+)\s*%\s*off/i);
+        var prm = text.match(/Buy Digital Discography\s*(.*?\bor more)/i);
+
+        var offer = {
+            owned:    owned,
+            count:    cm ? cm[1] : '',
+            discount: pm ? pm[1] : '',
+            price:    prm ? prm[1].trim() : '',
+        };
+        log('Discography item found: count=' + (offer.count || '?') +
+            ' discount=' + (offer.discount || '?') +
+            ' price="' + offer.price + '" owned=' + owned);
+        log('Discography item HTML: ' +
+            item.outerHTML.replace(/\s+/g, ' ').substring(0, 1500));
+        return owned ? null : offer;
+    }
+
+    function describeDiscographyOffer(offer) {
+        var parts = [];
+        if (offer.count)    parts.push(offer.count + ' releases');
+        if (offer.discount) parts.push(offer.discount + '% off');
+        if (offer.price)    parts.push(offer.price);
+        return parts.length ? ' (' + parts.join(', ') + ')' : '';
+    }
+
+    // ── Discography warning ──────────────────────────────────────────────────────
+
+    function ensureDiscogBox() {
+        var box = document.getElementById('bc-discog-warning');
+        if (!box) {
+            box = document.createElement('div');
+            box.id = 'bc-discog-warning';
+            Object.assign(box.style, {
+                position:     'fixed',
+                bottom:       '112px',
+                right:        '16px',
+                zIndex:       '999999',
+                background:   '#b9770e',
+                color:        '#fff',
+                fontFamily:   'sans-serif',
+                fontSize:     '13px',
+                padding:      '10px 16px',
+                borderRadius: '6px',
+                maxWidth:     '360px',
+                lineHeight:   '1.45',
+                boxShadow:    '0 2px 10px rgba(0,0,0,0.4)',
+            });
+
+            var msg = document.createElement('div');
+            msg.id = 'bc-discog-msg';
+            box.appendChild(msg);
+
+            var count = document.createElement('div');
+            count.id = 'bc-discog-count';
+            count.style.marginTop = '6px';
+            count.style.fontWeight = 'bold';
+            box.appendChild(count);
+
+            var btn = document.createElement('button');
+            btn.id = 'bc-discog-continue';
+            btn.textContent = 'Continue now';
+            Object.assign(btn.style, {
+                display:      'none',
+                marginTop:    '8px',
+                padding:      '5px 12px',
+                fontSize:     '12px',
+                cursor:       'pointer',
+                border:       'none',
+                borderRadius: '4px',
+                background:   '#fff',
+                color:        '#7a4a05',
+            });
+            box.appendChild(btn);
+
+            document.body.appendChild(box);
+        }
+        return {
+            box:   box,
+            msg:   box.querySelector('#bc-discog-msg'),
+            count: box.querySelector('#bc-discog-count'),
+            btn:   box.querySelector('#bc-discog-continue'),
+        };
+    }
+
+    // Shows the warning for this page. On the first discography page of a run
+    // it also pauses for DISCOG_PAUSE_MS (counting down, with a "Continue now"
+    // button) so that the user has time to press Abort. Later pages in the same
+    // run show the warning without pausing.
+    async function discographyCheck(offer) {
+        var first = GM_getValue(DISCOG_KEY, '') !== '1';
+        GM_setValue(DISCOG_KEY, '1');
+
+        var ui = ensureDiscogBox();
+        ui.msg.textContent =
+            '⚠️ This page offers the FULL DIGITAL DISCOGRAPHY' +
+            describeDiscographyOffer(offer) + '. ' +
+            'Adding releases one by one may cost more. To buy the discography ' +
+            'instead: press Abort, press Empty cart, then use "Buy Digital ' +
+            'Discography" on this page.';
+        log('Discography warning shown (first in run: ' + first + ')');
+
+        if (!first) return;
+
+        var skip = false;
+        ui.btn.style.display = 'inline-block';
+        ui.btn.onclick = function () { skip = true; };
+
+        var end = Date.now() + DISCOG_PAUSE_MS;
+        while (Date.now() < end && !aborted && !skip) {
+            var secs = Math.ceil((end - Date.now()) / 1000);
+            ui.count.textContent = 'Adding in ' + secs + ' s — press Abort to stop.';
+            await wait(250);
+        }
+
+        ui.btn.style.display = 'none';
+        ui.count.textContent = aborted
+            ? 'Queue aborted. Nothing further will be added.'
+            : '';
     }
 
     // ── Music-page URL resolver ──────────────────────────────────────────────────
@@ -1000,10 +1176,7 @@
         if (aborted) { hideAbortButton(); return; }
 
         log('Step 2: checking for Digital buy item…');
-        var digitalItem = Array.from(document.querySelectorAll('li.buyItem')).find(function (li) {
-            var t = li.querySelector('.buyItemPackageTitle');
-            return t && /digital/i.test(t.textContent);
-        });
+        var digitalItem = findDigitalItem();
         if (!digitalItem) {
             incStat(STAT_NODIG);
             showBanner('ℹ️ No Digital option — skipping.', '#8e44ad');
@@ -1073,6 +1246,14 @@
         }
 
         if (aborted) { hideAbortButton(); return; }
+
+        // Full-discography warning (and, on the first such page of a run, a
+        // pause that gives the user time to abort).
+        var discogOffer = readDiscographyOffer();
+        if (discogOffer) {
+            await discographyCheck(discogOffer);
+            if (aborted) { hideAbortButton(); return; }
+        }
 
         var progressStr = (progress && progress.total > 1)
             ? ' [' + progress.idx + '/' + progress.total + ']'
@@ -1263,10 +1444,7 @@
     // ── Phase 2b: from-here mode ─────────────────────────────────────────────────
 
     waitForElement('li.buyItem').then(function () {
-        var digitalItem = Array.from(document.querySelectorAll('li.buyItem')).find(function (li) {
-            var t = li.querySelector('.buyItemPackageTitle');
-            return t && /digital/i.test(t.textContent);
-        });
+        var digitalItem = findDigitalItem();
         if (!digitalItem) return;
 
         var btn = makeButton('🛒 Add This + … Following Releases to Cart');
@@ -1315,6 +1493,28 @@
             }
             note.textContent = '⚠️ ' + text;
         }
+
+        // Tell the user about a discography offer before the run is started.
+        (function showDiscogNote() {
+            var offer = readDiscographyOffer();
+            if (!offer) return;
+            var note = document.createElement('div');
+            note.id = 'bc-discog-note';
+            Object.assign(note.style, {
+                margin:       '0 0 8px 0',
+                padding:      '8px 12px',
+                background:   '#b9770e',
+                color:        '#fff',
+                borderRadius: '6px',
+                fontSize:     '12px',
+                lineHeight:   '1.4',
+                maxWidth:     '420px',
+            });
+            note.textContent = '⚠️ This page offers the full digital discography' +
+                describeDiscographyOffer(offer) +
+                '. Adding releases individually may cost more than buying it.';
+            btn.insertAdjacentElement('afterend', note);
+        })();
 
         fetchGridUrls(musicUrl, function (allUrls) {
             cachedUrls = allUrls || [];
