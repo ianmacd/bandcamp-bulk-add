@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      5.2
+// @version      5.3
 // @description  Queues every digital release on a Bandcamp /music page and adds
 //               each to the cart at the correct minimum price.
 //               Requires AdGuard Popup Blocker to be disabled for bandcamp.com.
@@ -25,7 +25,7 @@
 
     const path = location.pathname.replace(/\/$/, '');
 
-    function log(msg) { console.log('[BC-Cart v5.2] ' + msg); }
+    function log(msg) { console.log('[BC-Cart v5.3] ' + msg); }
     function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
 
     function waitForElement(selector, timeoutMs) {
@@ -49,7 +49,7 @@
             var c = get();
             if (!c) { reject(new Error('No #downloadButtons_download')); return; }
             log('Step 8: container display="' + c.style.display + '"');
-            if (c.style.display !== 'none') { resolve(c); return; }
+            if (c.style.display !== 'none') { log('Step 8: already visible.'); resolve(c); return; }
             var obs = new MutationObserver(function () {
                 var c = get();
                 if (!c) { obs.disconnect(); reject(new Error('Container left DOM')); return; }
@@ -88,35 +88,35 @@
         log(msg);
     }
 
-    // Inject a <script> into the PAGE context to set the price and call        // ← KEY FIX
-    // validate_display_price() directly via the page's own window.ko.          // ← KEY FIX
-    //                                                                           // ← KEY FIX
-    // Tampermonkey runs in an isolated sandbox: window.ko is undefined there.  // ← KEY FIX
-    // The page's ko/tko instance only exists in the page's JS context.         // ← KEY FIX
-    // A <script> tag injected into document.head runs in the page context      // ← KEY FIX
-    // and has full access to window.ko and all tko observables.                // ← KEY FIX
-    //                                                                           // ← KEY FIX
-    // Communication: the userscript sends a CustomEvent with the price;        // ← KEY FIX
-    // the injected page-context script listens, sets the KO observable, calls  // ← KEY FIX
-    // validate_display_price(), then fires a reply CustomEvent back.           // ← KEY FIX
+    // Inject page-context helper script.
+    // Runs in the page's own JS world where window.ko exists.
+    // KEY FIX v5.3: write user_price observable UNCONDITIONALLY before         // ← KEY FIX
+    // calling validate_display_price(). In v5.2 the write was conditional      // ← KEY FIX
+    // and silently skipped, so validate_display_price() read an empty          // ← KEY FIX
+    // observable and kept #downloadButtons_download hidden.                    // ← KEY FIX
     function injectPageContextHelper() {
-        if (document.getElementById('bc-cart-helper')) return; // already injected
+        if (document.getElementById('bc-cart-helper')) return;
         var script = document.createElement('script');
         script.id = 'bc-cart-helper';
         script.textContent = `
 (function() {
     window.addEventListener('bc-cart-set-price', function(e) {
-        var price = e.detail.price;
-        var result = { ok: false, method: 'none' };
+        var price = parseFloat(e.detail.price);
+        var result = { ok: false, method: 'none', userPriceWritten: false, detail: '' };
         try {
             var input = document.querySelector('#userPrice');
-            if (!input) { window.dispatchEvent(new CustomEvent('bc-cart-price-result', { detail: { ok: false, error: 'no #userPrice' } })); return; }
+            if (!input) {
+                window.dispatchEvent(new CustomEvent('bc-cart-price-result', {
+                    detail: { ok: false, error: 'no #userPrice' }
+                }));
+                return;
+            }
 
-            // Set the raw DOM value
-            input.value = price;
+            // Always set the raw DOM value
+            input.value = price.toFixed(2);
 
-            // Try to find and call validate_display_price via ko context
             var validated = false;
+
             if (window.ko) {
                 // Walk up from #userPrice to find the KO context
                 var node = input;
@@ -127,63 +127,86 @@
                             var targets = [ctx.$data, ctx.$parent, ctx.$root];
                             for (var i = 0; i < targets.length; i++) {
                                 var t = targets[i];
-                                if (t && typeof t.validate_display_price === 'function') {
-                                    if (t.user_price && typeof t.user_price === 'function') {
-                                        t.user_price(parseFloat(price));
-                                    }
+                                if (!t) continue;
+
+                                // ALWAYS write user_price observable first     // ← KEY FIX
+                                // regardless of whether validate_display_price  // ← KEY FIX
+                                // is present on the same object.               // ← KEY FIX
+                                if (typeof t.user_price === 'function') {
+                                    t.user_price(price);
+                                    result.userPriceWritten = true;
+                                    result.detail += 'user_price(' + price + ') written at depth=' + i + '; ';
+                                }
+
+                                if (typeof t.validate_display_price === 'function') {
                                     t.validate_display_price();
                                     validated = true;
-                                    result = { ok: true, method: 'ko.contextFor depth=' + i };
+                                    result.ok = true;
+                                    result.method = 'ko.contextFor depth=' + i;
+                                    result.detail += 'validate_display_price() called; ';
                                     break;
                                 }
                             }
                         }
-                    } catch(ex) {}
+                    } catch(ex) {
+                        result.detail += 'walk error: ' + ex + '; ';
+                    }
+                    if (validated) break;
                     node = node.parentElement;
                 }
 
-                // Broader search if walk failed
+                // Broader search across all data-bind nodes
                 if (!validated) {
                     var allBound = document.querySelectorAll('[data-bind]');
                     for (var j = 0; j < allBound.length; j++) {
                         try {
                             var d = window.ko.dataFor(allBound[j]);
-                            if (d && typeof d.validate_display_price === 'function') {
-                                if (d.user_price && typeof d.user_price === 'function') {
-                                    d.user_price(parseFloat(price));
-                                }
+                            if (!d) continue;
+
+                            if (typeof d.user_price === 'function') {           // ← KEY FIX
+                                d.user_price(price);                            // ← KEY FIX
+                                result.userPriceWritten = true;
+                                result.detail += 'user_price written (broad); ';
+                            }
+
+                            if (typeof d.validate_display_price === 'function') {
                                 d.validate_display_price();
                                 validated = true;
-                                result = { ok: true, method: 'ko.dataFor broad search' };
+                                result.ok = true;
+                                result.method = 'ko.dataFor broad search j=' + j;
+                                result.detail += 'validate_display_price() called (broad); ';
                                 break;
                             }
-                        } catch(ex) {}
+                        } catch(ex) {
+                            result.detail += 'broad error: ' + ex + '; ';
+                        }
                     }
                 }
+            } else {
+                result.detail += 'window.ko not found; ';
             }
 
-            // Last resort: fire native events from page context (isTrusted=false
-            // but from page context, not sandbox — behaves differently)
+            // If still not validated, fire events as last resort
             if (!validated) {
                 input.dispatchEvent(new Event('input',  { bubbles: true }));
                 input.dispatchEvent(new Event('change', { bubbles: true }));
-                result = { ok: false, method: 'event fallback' };
+                result.method = 'event fallback';
+                result.detail += 'event fallback used; ';
             }
 
         } catch(err) {
-            result = { ok: false, error: err.toString() };
+            result.error = err.toString();
         }
         window.dispatchEvent(new CustomEvent('bc-cart-price-result', { detail: result }));
     });
 
-    console.log('[BC-Cart page-context] helper ready.');
+    console.log('[BC-Cart page-context v5.3] helper ready.');
 })();
         `;
         document.head.appendChild(script);
         log('Page-context helper injected.');
     }
 
-    // Send the price to the page-context helper and wait for its reply.
     function setPriceViaPageContext(price) {
         return new Promise(function (resolve) {
             function onResult(e) {
@@ -251,7 +274,6 @@
 
     async function processPage() {
 
-        // Inject the page-context helper immediately
         injectPageContextHelper();
 
         log('Step 1: waiting for li.buyItem…');
@@ -301,12 +323,10 @@
         log('Step 6: found.');
 
         showBanner('💰 Entering ' + price + ' for "' + title + '" (' + queue.length + ' left after this)');
-
-        // Set price via page-context helper — this runs in the page's JS world  // ← KEY FIX
-        // where window.ko exists. The sandbox cannot access ko directly.         // ← KEY FIX
         var result = await setPriceViaPageContext(price);
-        log('Step 7: price result = ' + JSON.stringify(result));
+        log('Step 7 complete: ' + JSON.stringify(result));
 
+        // Give Knockout time to re-render after user_price observable updated
         await wait(500);
 
         log('Step 8: waiting for checkout container…');
