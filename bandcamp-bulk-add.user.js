@@ -1,10 +1,12 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      7.9
+// @version      7.10
 // @description  Queues every digital release on a Bandcamp /music page and POSTs
-//               each directly to the Bandcamp cart API. Reads the per-release
-//               library minimum from absoluteMinCurrency in the Knockout viewmodel.
+//               each directly to the Bandcamp cart API — no modal interaction
+//               except for NYP releases, where the modal is opened briefly to
+//               read absoluteMinCurrency from the Knockout viewmodel.
+//               NYP detection: freeDownloadPage != null in data-tralbum.
 // @author       You
 // @match        *://*.bandcamp.com/music
 // @match        *://*.bandcamp.com/album/*
@@ -27,7 +29,7 @@
 
     const path = location.pathname.replace(/\/$/, '');
 
-    function log(msg) { console.log('[BC-Cart v7.9] ' + msg); }
+    function log(msg) { console.log('[BC-Cart v7.10] ' + msg); }
     function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
 
     function waitForElement(selector, timeoutMs) {
@@ -85,16 +87,33 @@
             if (!tb) return null;
             var current = tb.current || {};
 
-            log('getTralbumData: is_set_price=' + current.is_set_price +
+            // freeDownloadPage is non-null when the release is free/NYP —
+            // i.e. it can be downloaded for free and only requires the platform
+            // minimum to be added to the library.
+            // When null, the release is a paid purchase and minimum_price is
+            // the enforced floor.
+            var isNYP = tb.freeDownloadPage != null;
+
+            var minPrice = 0;
+            if (!isNYP) {
+                var mnz = parseFloat(current.minimum_price_nonzero);
+                var mn  = parseFloat(current.minimum_price);
+                if (!isNaN(mnz) && mnz > 0) minPrice = mnz;
+                else if (!isNaN(mn) && mn > 0) minPrice = mn;
+            }
+
+            log('getTralbumData: freeDownloadPage=' + (tb.freeDownloadPage ? 'SET' : 'null') +
+                ' minimum_price=' + current.minimum_price +
                 ' minimum_price_nonzero=' + current.minimum_price_nonzero +
-                ' minimum_price=' + current.minimum_price);
+                ' → isNYP=' + isNYP + ' minPrice=' + minPrice);
 
             return {
-                itemType: tb.item_type,
-                itemId:   current.id,
-                bandId:   tb.band_id || null,
-                minPrice: 0,   // always resolved via modal
-                title:    current.title || '(unknown)'
+                itemType:   tb.item_type,
+                itemId:     current.id,
+                bandId:     tb.band_id || null,
+                minPrice:   minPrice,
+                needsModal: isNYP,
+                title:      current.title || '(unknown)'
             };
         } catch (e) {
             log('getTralbumData error: ' + e);
@@ -102,8 +121,8 @@
         }
     }
 
-    // Open the buy modal, read absoluteMinCurrency from the Knockout viewmodel
-    // (the enforced per-release library-addition minimum), then close the modal.
+    // For NYP releases: open the buy modal, wait for Knockout to bind, read
+    // absoluteMinCurrency (the per-release library-addition minimum), then close.
     async function readModalMinPrice(digitalItem) {
         var buyBtn = digitalItem.querySelector('button');
         if (!buyBtn) { log('readModalMinPrice: no buy button'); return 0; }
@@ -119,7 +138,7 @@
             if (input) break;
         }
         if (!input) { log('readModalMinPrice: #userPrice never appeared'); return 0; }
-        await wait(400);
+        await wait(400); // allow Knockout to finish binding
 
         var minPrice = 0;
         try {
@@ -133,9 +152,8 @@
             log('readModalMinPrice: ko.dataFor failed: ' + e);
         }
 
-        // Close the modal. Bandcamp renders a close link/button inside
-        // .lightbox-parent with data-bind containing "closeOverlay" or similar.
-        // Try several selectors in order of specificity.
+        // Close the modal by clicking its own close button — no synthetic
+        // key events, which crash Bandcamp's inject-root-bundle.
         await wait(100);
         var closer =
             document.querySelector('.lightbox-closer') ||
@@ -150,10 +168,11 @@
             log('readModalMinPrice: closing via "' + (closer.className || closer.tagName) + '"');
             closer.click();
         } else {
-            // Last resort: click outside the modal (the overlay backdrop)
+            // Last resort: click the backdrop
             log('readModalMinPrice: no close button found — clicking backdrop');
-            var backdrop = document.querySelector('.lightbox-parent') ||
-                           document.querySelector('.lightbox-bg');
+            var backdrop =
+                document.querySelector('.lightbox-parent') ||
+                document.querySelector('.lightbox-bg');
             if (backdrop) backdrop.click();
         }
         await wait(300);
@@ -302,17 +321,21 @@
             showBanner('⚠️ Could not read release data — skipping.', '#e67e22');
             advance(); return;
         }
-        log('Step 3: title="' + tb.title + '" type=' + tb.itemType + ' id=' + tb.itemId);
+        log('Step 3: title="' + tb.title + '" type=' + tb.itemType +
+            ' id=' + tb.itemId + ' needsModal=' + tb.needsModal + ' minPrice=' + tb.minPrice);
 
-        // Step 4: open the modal, read absoluteMinCurrency, close the modal.
-        log('Step 4: reading library minimum from modal…');
-        var modalMin = await readModalMinPrice(digitalItem);
-        log('Step 4: modal minimum = ' + modalMin);
-        if (modalMin === 0) {
-            showBanner('⚠️ Could not read price for "' + tb.title + '" — skipping.', '#e67e22');
-            advance(); return;
+        // Step 4: NYP releases only — open the modal to read absoluteMinCurrency
+        // from the Knockout viewmodel, then close it before any API call.
+        if (tb.needsModal) {
+            log('Step 4: NYP release — reading library minimum from modal…');
+            var modalMin = await readModalMinPrice(digitalItem);
+            log('Step 4: modal minimum = ' + modalMin);
+            if (modalMin === 0) {
+                showBanner('⚠️ Could not read price for "' + tb.title + '" — skipping.', '#e67e22');
+                advance(); return;
+            }
+            tb.minPrice = modalMin;
         }
-        tb.minPrice = modalMin;
 
         log('Step 5: submitting to cart at ' + tb.minPrice.toFixed(2) + '…');
         showBanner('🛒 Adding "' + tb.title + '" to cart…');
