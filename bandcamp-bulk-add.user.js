@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      5.1
+// @version      5.2
 // @description  Queues every digital release on a Bandcamp /music page and adds
 //               each to the cart at the correct minimum price.
 //               Requires AdGuard Popup Blocker to be disabled for bandcamp.com.
@@ -25,7 +25,7 @@
 
     const path = location.pathname.replace(/\/$/, '');
 
-    function log(msg) { console.log('[BC-Cart v5.1] ' + msg); }
+    function log(msg) { console.log('[BC-Cart v5.2] ' + msg); }
     function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
 
     function waitForElement(selector, timeoutMs) {
@@ -45,13 +45,13 @@
     function waitForCheckoutVisible(timeoutMs) {
         timeoutMs = timeoutMs || 8000;
         return new Promise(function (resolve, reject) {
-            function getContainer() { return document.querySelector('#downloadButtons_download'); }
-            var c = getContainer();
+            function get() { return document.querySelector('#downloadButtons_download'); }
+            var c = get();
             if (!c) { reject(new Error('No #downloadButtons_download')); return; }
-            log('Step 8: container found, display="' + c.style.display + '"');
-            if (c.style.display !== 'none') { log('Step 8: already visible.'); resolve(c); return; }
+            log('Step 8: container display="' + c.style.display + '"');
+            if (c.style.display !== 'none') { resolve(c); return; }
             var obs = new MutationObserver(function () {
-                var c = getContainer();
+                var c = get();
                 if (!c) { obs.disconnect(); reject(new Error('Container left DOM')); return; }
                 if (c.style.display !== 'none') {
                     log('Step 8: now visible.');
@@ -61,8 +61,8 @@
             obs.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['style'] });
             setTimeout(function () {
                 obs.disconnect();
-                var c = getContainer();
-                log('Step 8 TIMEOUT. display="' + (c ? c.style.display : 'NOT IN DOM') + '"');
+                var c = get();
+                log('Step 8 TIMEOUT. display="' + (c ? c.style.display : 'GONE') + '"');
                 if (c) log('innerHTML: ' + c.innerHTML);
                 reject(new Error('Timeout'));
             }, timeoutMs);
@@ -88,84 +88,112 @@
         log(msg);
     }
 
-    // Set the price and trigger validate_display_price() directly.              // ← KEY FIX
-    //                                                                            // ← KEY FIX
-    // All previous approaches dispatched synthetic DOM events ('change',        // ← KEY FIX
-    // 'input', Tab keypresses, blur). tko ignores synthetic events because      // ← KEY FIX
-    // they have isTrusted=false. Confirmed: log shows price set correctly       // ← KEY FIX
-    // but container never becomes visible — validate_display_price() never ran. // ← KEY FIX
-    //                                                                            // ← KEY FIX
-    // Fix: bypass the event system entirely.                                    // ← KEY FIX
-    //   1. Write directly to the Knockout observable (not the DOM element)      // ← KEY FIX
-    //      so the viewmodel's internal state has the correct price.             // ← KEY FIX
-    //   2. Call validate_display_price() directly via ko.contextFor().          // ← KEY FIX
-    //      This is the exact function Bandcamp binds to the change event —      // ← KEY FIX
-    //      we simply call it ourselves instead of waiting for an event.         // ← KEY FIX
-    function setPriceAndValidate(el, value) {
-        log('Setting price to "' + value + '" via Knockout viewmodel…');
+    // Inject a <script> into the PAGE context to set the price and call        // ← KEY FIX
+    // validate_display_price() directly via the page's own window.ko.          // ← KEY FIX
+    //                                                                           // ← KEY FIX
+    // Tampermonkey runs in an isolated sandbox: window.ko is undefined there.  // ← KEY FIX
+    // The page's ko/tko instance only exists in the page's JS context.         // ← KEY FIX
+    // A <script> tag injected into document.head runs in the page context      // ← KEY FIX
+    // and has full access to window.ko and all tko observables.                // ← KEY FIX
+    //                                                                           // ← KEY FIX
+    // Communication: the userscript sends a CustomEvent with the price;        // ← KEY FIX
+    // the injected page-context script listens, sets the KO observable, calls  // ← KEY FIX
+    // validate_display_price(), then fires a reply CustomEvent back.           // ← KEY FIX
+    function injectPageContextHelper() {
+        if (document.getElementById('bc-cart-helper')) return; // already injected
+        var script = document.createElement('script');
+        script.id = 'bc-cart-helper';
+        script.textContent = `
+(function() {
+    window.addEventListener('bc-cart-set-price', function(e) {
+        var price = e.detail.price;
+        var result = { ok: false, method: 'none' };
+        try {
+            var input = document.querySelector('#userPrice');
+            if (!input) { window.dispatchEvent(new CustomEvent('bc-cart-price-result', { detail: { ok: false, error: 'no #userPrice' } })); return; }
 
-        // Set the raw DOM value so the input visually shows the price
-        el.value = value;
+            // Set the raw DOM value
+            input.value = price;
 
-        // Walk up the DOM to find the Knockout context/viewmodel             // ← KEY FIX
-        var validated = false;
-        var node = el;
-        while (node) {
-            try {
-                // ko is Bandcamp's global Knockout instance (tko)
-                var ctx = window.ko && (window.ko.contextFor(node) || { $data: window.ko.dataFor(node) });
-                if (ctx) {
-                    var vm = ctx.$data;
-                    // Look for validate_display_price on the viewmodel or its parents
-                    var targets = [vm, ctx.$parent, ctx.$root];
-                    for (var i = 0; i < targets.length; i++) {
-                        var t = targets[i];
-                        if (t && typeof t.validate_display_price === 'function') {
-                            log('Found validate_display_price on context at depth ' + i + '. Calling it.');
-                            // Also try to write to the Knockout observable directly
-                            if (t.user_price && typeof t.user_price === 'function') {
-                                t.user_price(parseFloat(value));
-                                log('Wrote to user_price observable: ' + value);
+            // Try to find and call validate_display_price via ko context
+            var validated = false;
+            if (window.ko) {
+                // Walk up from #userPrice to find the KO context
+                var node = input;
+                while (node && !validated) {
+                    try {
+                        var ctx = window.ko.contextFor(node);
+                        if (ctx) {
+                            var targets = [ctx.$data, ctx.$parent, ctx.$root];
+                            for (var i = 0; i < targets.length; i++) {
+                                var t = targets[i];
+                                if (t && typeof t.validate_display_price === 'function') {
+                                    if (t.user_price && typeof t.user_price === 'function') {
+                                        t.user_price(parseFloat(price));
+                                    }
+                                    t.validate_display_price();
+                                    validated = true;
+                                    result = { ok: true, method: 'ko.contextFor depth=' + i };
+                                    break;
+                                }
                             }
-                            t.validate_display_price();
-                            validated = true;
-                            break;
                         }
+                    } catch(ex) {}
+                    node = node.parentElement;
+                }
+
+                // Broader search if walk failed
+                if (!validated) {
+                    var allBound = document.querySelectorAll('[data-bind]');
+                    for (var j = 0; j < allBound.length; j++) {
+                        try {
+                            var d = window.ko.dataFor(allBound[j]);
+                            if (d && typeof d.validate_display_price === 'function') {
+                                if (d.user_price && typeof d.user_price === 'function') {
+                                    d.user_price(parseFloat(price));
+                                }
+                                d.validate_display_price();
+                                validated = true;
+                                result = { ok: true, method: 'ko.dataFor broad search' };
+                                break;
+                            }
+                        } catch(ex) {}
                     }
                 }
-            } catch (e) { /* node may not be in a KO context */ }
-            if (validated) break;
-            node = node.parentElement;
-        }
-
-        if (!validated) {
-            // Fallback: try every observable on every KO context on the page
-            log('validate_display_price not found by walking DOM — trying broader search…');
-            var allNodes = document.querySelectorAll('[data-bind]');
-            for (var j = 0; j < allNodes.length; j++) {
-                try {
-                    var d = window.ko && window.ko.dataFor(allNodes[j]);
-                    if (d && typeof d.validate_display_price === 'function') {
-                        if (d.user_price && typeof d.user_price === 'function') {
-                            d.user_price(parseFloat(value));
-                            log('Wrote to user_price observable (broad search).');
-                        }
-                        d.validate_display_price();
-                        log('Called validate_display_price via broad search.');
-                        validated = true;
-                        break;
-                    }
-                } catch (e) {}
             }
-        }
 
-        if (!validated) {
-            log('WARN: validate_display_price not found anywhere. Falling back to event dispatch.');
-            el.dispatchEvent(new Event('input',  { bubbles: true }));
-            el.dispatchEvent(new Event('change', { bubbles: true }));
-        }
+            // Last resort: fire native events from page context (isTrusted=false
+            // but from page context, not sandbox — behaves differently)
+            if (!validated) {
+                input.dispatchEvent(new Event('input',  { bubbles: true }));
+                input.dispatchEvent(new Event('change', { bubbles: true }));
+                result = { ok: false, method: 'event fallback' };
+            }
 
-        log('Price set. DOM value: "' + el.value + '". Validated: ' + validated);
+        } catch(err) {
+            result = { ok: false, error: err.toString() };
+        }
+        window.dispatchEvent(new CustomEvent('bc-cart-price-result', { detail: result }));
+    });
+
+    console.log('[BC-Cart page-context] helper ready.');
+})();
+        `;
+        document.head.appendChild(script);
+        log('Page-context helper injected.');
+    }
+
+    // Send the price to the page-context helper and wait for its reply.
+    function setPriceViaPageContext(price) {
+        return new Promise(function (resolve) {
+            function onResult(e) {
+                window.removeEventListener('bc-cart-price-result', onResult);
+                log('Page-context result: ' + JSON.stringify(e.detail));
+                resolve(e.detail);
+            }
+            window.addEventListener('bc-cart-price-result', onResult);
+            window.dispatchEvent(new CustomEvent('bc-cart-set-price', { detail: { price: price } }));
+        });
     }
 
     // ── Phase 1: /music page ──────────────────────────────────────────────────────
@@ -223,6 +251,9 @@
 
     async function processPage() {
 
+        // Inject the page-context helper immediately
+        injectPageContextHelper();
+
         log('Step 1: waiting for li.buyItem…');
         try { await waitForElement('li.buyItem'); }
         catch (_) { showBanner('⚠️ No buy items — skipping.', '#e67e22'); advance(); return; }
@@ -266,17 +297,16 @@
         log('Step 6: waiting for #userPrice…');
         try { await waitForElement('#userPrice'); }
         catch (_) { showBanner('⚠️ Price input did not appear — skipping.', '#e67e22'); advance(); return; }
-
-        // Re-query fresh after a short settle
         await wait(300);
-        var priceInput = document.querySelector('#userPrice');
-        if (!priceInput) { showBanner('⚠️ #userPrice vanished — skipping.', '#e67e22'); advance(); return; }
-        log('Step 6: found, value="' + priceInput.value + '"');
+        log('Step 6: found.');
 
         showBanner('💰 Entering ' + price + ' for "' + title + '" (' + queue.length + ' left after this)');
-        setPriceAndValidate(priceInput, price);
 
-        // Give Knockout time to update the UI after validate_display_price()
+        // Set price via page-context helper — this runs in the page's JS world  // ← KEY FIX
+        // where window.ko exists. The sandbox cannot access ko directly.         // ← KEY FIX
+        var result = await setPriceViaPageContext(price);
+        log('Step 7: price result = ' + JSON.stringify(result));
+
         await wait(500);
 
         log('Step 8: waiting for checkout container…');
