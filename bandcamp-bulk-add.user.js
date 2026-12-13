@@ -1,12 +1,16 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      7.71
+// @version      7.72
 // @description  Queues every digital release on a Bandcamp /music page and POSTs
 //               each directly to the Bandcamp cart API — no modal interaction
 //               except for NYP releases, where the modal is opened briefly to
 //               read absoluteMinCurrency from the Knockout viewmodel, and is
 //               then closed again (see closeBuyModal).
+//               The digital item is the li.buyItem with class "digital" (see
+//               findDigitalItem). Merch packages (class "package", buttons
+//               "order_package_link") are never taken for it, even when their
+//               title contains the word "digital".
 //               NYP detection (either):
 //                 - freeDownloadPage != null in data-tralbum
 //                 - "name your price" text in any .buyItemExtra element of the
@@ -223,6 +227,18 @@
 //               the price limit"). 0 still means no limit.
 //               v7.71: the single limit is replaced by one limit per currency
 //               (bc_cart_max_prices). The old bc_cart_max_price is deleted.
+//               v7.72: fixed the wrong digital item being picked. Some pages
+//               list a merch package whose title contains "(digital)" (observed:
+//               "One Universal Breath - Elliptical Pathways edition (digital)"
+//               at quietdetails.bandcamp.com), before the real digital item.
+//               The old title match chose that package, so its price was used
+//               and the "Add…" line was placed below it. The digital item is
+//               now the li.buyItem with class "digital"; any item with class
+//               "package", an order_package_link button or a data-pkg
+//               attribute is a package and is never accepted (see
+//               findDigitalItem / isPackageItem). The title match remains only
+//               as a fallback, and applies to non-package items. The
+//               discography finder also skips packages.
 // @author       You
 // @match        *://*.bandcamp.com/music
 // @match        *://*.bandcamp.com/album/*
@@ -390,7 +406,7 @@
     // ── Logging ──────────────────────────────────────────────────────────────────
 
     function log(msg) {
-        console.log('[BC-Cart v7.71] ' + msg);
+        console.log('[BC-Cart v7.72] ' + msg);
         // Remember why the in-place side-cart update failed (shown after a
         // fallback reload).
         var m = /^(?:updateSideCartInPlace: |refreshSideCart: the in-place update threw: )(.*)$/.exec(msg);
@@ -964,28 +980,84 @@
 
     // ── Buy-item finders ─────────────────────────────────────────────────────────
     //
-    // The buy box is a list of li.buyItem entries. A page may offer, among
-    // others, "Digital Album Streaming + Download" and "Full Digital
-    // Discography". The latter's title also contains "Digital", so the digital
-    // finder must exclude it explicitly.
+    // The buy box is a list of li.buyItem entries. Observed markup (v7.72):
+    //
+    //   <li class="buyItem digital">   the release's own digital item
+    //       title "Digital Album" / "Digital Track"; buttons "download-link"
+    //   <li class="buyItem package">   a merch package (vinyl, CD, cassette …)
+    //       title as the artist wrote it; buttons "order_package_link" with a
+    //       data-pkg attribute
+    //   <li class="buyItem">           a sold-out package, which has no
+    //       buttons at all (its class does not say "package"), and
+    //       "Full Digital Discography" and similar offers
+    //
+    // An artist may give a package any title, including one that contains the
+    // word "digital" (observed: "One Universal Breath - Elliptical Pathways
+    // edition (digital)", a package priced differently from the real digital
+    // item, listed before it). Titles therefore cannot be trusted: the digital
+    // item is identified by its class, and anything that is a package is
+    // excluded outright.
 
     function buyItemTitle(li) {
         var t = li.querySelector('.buyItemPackageTitle');
         return t ? t.textContent : '';
     }
 
+    // True for a merch package, however it is titled.
+    function isPackageItem(li) {
+        return li.classList.contains('package') ||
+               !!li.querySelector('.order_package_link, [data-pkg]');
+    }
+
+    function isDiscographyItem(li) {
+        return /discography/i.test(buyItemTitle(li));
+    }
+
+    // The release's own digital item, or undefined. Order of preference:
+    //   1. an li.buyItem with class "digital" that is not a package and not
+    //      the discography offer;
+    //   2. failing that (markup changed?), an item that is not a package and
+    //      not the discography offer, and whose title contains "digital".
+    // The first match is used; if several items carry class "digital", that is
+    // logged.
     function findDigitalItem() {
-        return Array.from(document.querySelectorAll('li.buyItem')).find(function (li) {
-            var t = buyItemTitle(li);
-            return /digital/i.test(t) && !/discography/i.test(t);
+        var items = Array.from(document.querySelectorAll('li.buyItem'));
+
+        var byClass = items.filter(function (li) {
+            return li.classList.contains('digital') &&
+                   !isPackageItem(li) && !isDiscographyItem(li);
         });
+        if (byClass.length) {
+            if (byClass.length > 1) {
+                log('findDigitalItem: ' + byClass.length +
+                    ' items have class "digital"; using the first');
+            }
+            log('findDigitalItem: chose by class "digital": "' +
+                buyItemTitle(byClass[0]).trim() + '"');
+            return byClass[0];
+        }
+
+        var byTitle = items.find(function (li) {
+            return !isPackageItem(li) && !isDiscographyItem(li) &&
+                   /digital/i.test(buyItemTitle(li));
+        });
+        if (byTitle) {
+            log('findDigitalItem: no item has class "digital"; fell back to the title: "' +
+                buyItemTitle(byTitle).trim() + '"');
+        } else {
+            log('findDigitalItem: no digital item among ' + items.length +
+                ' buy item(s): ' + JSON.stringify(items.map(function (li) {
+                    return { cls: li.className, title: buyItemTitle(li).trim().substring(0, 60) };
+                })));
+        }
+        return byTitle;
     }
 
     function findDiscographyItem() {
-        var items = Array.from(document.querySelectorAll('li.buyItem'));
-        var byTitle = items.find(function (li) {
-            return /discography/i.test(buyItemTitle(li));
-        });
+        // Packages are never the discography offer, whatever their text says.
+        var items = Array.from(document.querySelectorAll('li.buyItem'))
+            .filter(function (li) { return !isPackageItem(li); });
+        var byTitle = items.find(isDiscographyItem);
         if (byTitle) return byTitle;
         // Fallback: the title element may use a different class.
         return items.find(function (li) {
@@ -2697,6 +2769,8 @@
     //   - The position of this release in a grid is found with findRelease
     //     (v7.68), so that a grid entry under the artist's custom domain is
     //     recognised.
+    //   - The sentence goes below the digital item's own buy links (v7.72: the
+    //     digital item is the one found by findDigitalItem, never a package).
 
     waitForElement('li.buyItem').then(function () {
         var digitalItem = findDigitalItem();
