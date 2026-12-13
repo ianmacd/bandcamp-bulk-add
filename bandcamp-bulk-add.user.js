@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      7.59
+// @version      7.60
 // @description  Queues every digital release on a Bandcamp /music page and POSTs
 //               each directly to the Bandcamp cart API — no modal interaction
 //               except for NYP releases, where the modal is opened briefly to
@@ -11,7 +11,9 @@
 //                 - freeDownloadPage != null in data-tralbum
 //                 - "name your price" text in any .buyItemExtra element of the
 //                   digital item
-//               Fixed-price releases use minimum_price_nonzero from data-tralbum
+//               Fixed-price (and "or more") releases are priced from the figure
+//               shown beside the "Buy Digital Album" button, then from
+//               minimum_price, then from minimum_price_nonzero in data-tralbum,
 //               without opening the modal. If no price can be determined for a
 //               non-NYP release, the modal is used as a safety net.
 //               Free e-mail downloads (no .buyItemExtra and a "Free Download"
@@ -113,6 +115,10 @@
 //               v7.59: the buy dialog's own close control
 //               (.ui-dialog-titlebar-close, a jQuery UI dialog) is now tried
 //               first, scoped to the dialog itself.
+//               v7.60: fixed wrong prices on "or more" releases (for example
+//               9 NOK instead of 90 NOK). Their minimum_price_nonzero is
+//               unreliable, so the price shown beside the buy button is now
+//               used first, then minimum_price, then minimum_price_nonzero.
 // @author       You
 // @match        *://*.bandcamp.com/music
 // @match        *://*.bandcamp.com/album/*
@@ -174,7 +180,7 @@
 
     // ── Logging ──────────────────────────────────────────────────────────────────
 
-    function log(msg) { console.log('[BC-Cart v7.59] ' + msg); }
+    function log(msg) { console.log('[BC-Cart v7.60] ' + msg); }
     function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
 
     // ── Stat helpers ─────────────────────────────────────────────────────────────
@@ -793,13 +799,41 @@
     //                                           floor (e.g. £0.50) is only
     //                                           available from the modal
     //
-    // minimum_price == 0 is deliberately NOT an NYP signal: fixed-price releases
-    // also report minimum_price 0 (observed: a fixed £4 release had
+    // "or more" releases (a listed price with the words "or more" beside it)
+    // are NOT treated as NYP: the listed price is what is wanted, not the
+    // lowest amount Bandcamp would accept.
+    //
+    // minimum_price == 0 is deliberately NOT an NYP signal: fixed-price
+    // releases also report minimum_price 0 (observed: a fixed £4 release had
     // minimum_price=0, minimum_price_nonzero=4).
     //
-    // Fixed-price releases use minimum_price_nonzero (falling back to
-    // minimum_price). If neither yields a positive price, the modal is used as a
-    // safety net rather than submitting £0.00.
+    // Fixed-price and "or more" releases are priced, in order of preference,
+    // from the price shown beside the buy button (readDomListedPrice), then
+    // minimum_price, then minimum_price_nonzero. minimum_price_nonzero is
+    // unreliable: on "or more" releases it was seen at a tenth of the listed
+    // price (9 for 90 NOK, 7 for 70 NOK) or otherwise wrong (7 for €9.90,
+    // where minimum_price was 9.9). If none yields a positive price, the modal
+    // is used as a safety net rather than submitting £0.00.
+
+    // The price shown beside the "Buy Digital Album" button, e.g. "90" or
+    // "€9.90". Returns 0 when no number is shown (name-your-price releases
+    // with a zero minimum show only the words "name your price").
+    function readDomListedPrice(digitalItem) {
+        var el = digitalItem.querySelector('.main-button .base-text-color');
+        if (!el) return 0;
+        var m = el.textContent.match(/\d[\d.,]*/);
+        if (!m) return 0;
+        var s = m[0];
+        var lastComma = s.lastIndexOf(','), lastDot = s.lastIndexOf('.');
+        if (lastComma > lastDot && /,\d{1,2}$/.test(s)) {
+            s = s.replace(/\./g, '').replace(',', '.');   // "9,90" or "1.200,50"
+        } else {
+            s = s.replace(/,/g, '');                      // "9.90" or "1,200"
+        }
+        var v = parseFloat(s);
+        log('readDomListedPrice: "' + el.textContent.trim() + '" → ' + v);
+        return isNaN(v) ? 0 : v;
+    }
 
     function getTralbumData(digitalItem) {
         try {
@@ -828,8 +862,20 @@
             var minPrice = 0;
             var needsModal = isNYP;
             if (!isNYP) {
-                if (!isNaN(mnz) && mnz > 0) minPrice = mnz;
-                else if (!isNaN(mn) && mn > 0) minPrice = mn;
+                // Order of preference: the price shown on the page, then
+                // minimum_price, then minimum_price_nonzero. The last is
+                // unreliable: on "or more" releases it was seen at a tenth
+                // of the listed price (9 for 90 NOK) or otherwise wrong
+                // (7 for €9.90).
+                var domPrice = digitalItem ? readDomListedPrice(digitalItem) : 0;
+                var priceSource = '';
+                if (domPrice > 0)                { minPrice = domPrice; priceSource = 'price shown on the page'; }
+                else if (!isNaN(mn)  && mn  > 0) { minPrice = mn;       priceSource = 'minimum_price'; }
+                else if (!isNaN(mnz) && mnz > 0) { minPrice = mnz;      priceSource = 'minimum_price_nonzero'; }
+                log('getTralbumData: price ' + minPrice + ' taken from ' +
+                    (priceSource || '(nothing)') +
+                    ' [page=' + domPrice + ' minimum_price=' + mn +
+                    ' minimum_price_nonzero=' + mnz + ']');
                 if (minPrice === 0) {
                     needsModal = true;
                     log('getTralbumData: non-NYP release with no determinable price — falling back to modal');
