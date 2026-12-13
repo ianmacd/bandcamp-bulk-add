@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/local/bandcamp-bulk-cart
-// @version      7.47
+// @version      7.48
 // @description  Queues every digital release on a Bandcamp /music page and POSTs
 //               each directly to the Bandcamp cart API — no modal interaction
 //               except for NYP releases, where the modal is opened briefly to
@@ -13,6 +13,9 @@
 //               Fixed-price releases use minimum_price_nonzero from data-tralbum
 //               without opening the modal. If no price can be determined for a
 //               non-NYP release, the modal is used as a safety net.
+//               Free e-mail downloads (no .buyItemExtra and a "Free Download"
+//               button) are skipped: they are not sold through the cart, and
+//               data-tralbum misreports them as fixed-price.
 //               Currency symbol resolution (in priority order):
 //                 1. DOM: bare ISO code in .buyItemExtra (e.g. "SEK")
 //                 2. DOM: leading symbol before first digit (e.g. "£9.99")
@@ -39,7 +42,8 @@
 //               If the browser is closed or navigates away mid-queue, a resume
 //               prompt is shown on the next album/track page load.
 //               A summary banner at the end shows counts of added, already
-//               owned, no digital option, and failed releases.
+//               owned, free e-mail downloads skipped, no digital option, and
+//               failed releases.
 //               An "Empty cart" <a> element with classes buttonLink notSkinnable
 //               is injected into #sidecartFooter above the checkout button.
 //               Using an <a> (same element type as #sidecartCheckout) ensures
@@ -52,16 +56,15 @@
 //               v7.45: added "name your price" DOM-text NYP detection.
 //               v7.46: removed minimum_price == 0 as an NYP signal; all
 //               .buyItemExtra elements checked; modal fallback; extra logging.
-//               v7.47: (1) cart-wipe protection — every req=add reply is now
-//               validated (must contain cart items, must contain the item just
-//               added, and the item count must not shrink). If the server
-//               returns an empty cart the queue is halted immediately with a
-//               red banner and the full reply is logged. Previously such a
-//               reply was reported as "Added" and the queue carried on.
-//               (2) When the current release is not in the linked grid, only
-//               that release is processed, with an amber explanation, instead
-//               of silently queueing from position 0. (3) When a digital item
-//               has no .buyItemExtra, its HTML is logged for diagnosis.
+//               v7.47: cart-wipe protection (every req=add reply validated; queue
+//               halted if the cart comes back empty or shrinks); single-release
+//               mode with amber warning when the current release is not in the
+//               linked grid; digital-item HTML logged when no .buyItemExtra.
+//               v7.48: free e-mail downloads are now skipped (see above) and
+//               counted separately in the summary. Observed trigger: a track
+//               whose data-tralbum said minimum_price=1.5, download_pref=1 but
+//               whose page offered only a "Free Download" (e-mail) button;
+//               posting it to the cart coincided with the cart being emptied.
 // @author       You
 // @match        *://*.bandcamp.com/music
 // @match        *://*.bandcamp.com/album/*
@@ -92,6 +95,7 @@
     const STAT_OWNED  = 'bc_stat_owned';
     const STAT_NODIG  = 'bc_stat_nodig';
     const STAT_FAILED = 'bc_stat_failed';
+    const STAT_FREE   = 'bc_stat_free';
 
     const AMBER = '#d68910';
 
@@ -109,7 +113,7 @@
 
     // ── Logging ──────────────────────────────────────────────────────────────────
 
-    function log(msg) { console.log('[BC-Cart v7.47] ' + msg); }
+    function log(msg) { console.log('[BC-Cart v7.48] ' + msg); }
     function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
 
     // ── Stat helpers ─────────────────────────────────────────────────────────────
@@ -118,14 +122,24 @@
         GM_setValue(key, (parseInt(GM_getValue(key, 0), 10) || 0) + 1);
     }
 
+    function resetStats() {
+        GM_setValue(STAT_ADDED,  0);
+        GM_setValue(STAT_OWNED,  0);
+        GM_setValue(STAT_NODIG,  0);
+        GM_setValue(STAT_FAILED, 0);
+        GM_setValue(STAT_FREE,   0);
+    }
+
     function buildSummary() {
         var added  = parseInt(GM_getValue(STAT_ADDED,  0), 10) || 0;
         var owned  = parseInt(GM_getValue(STAT_OWNED,  0), 10) || 0;
+        var free   = parseInt(GM_getValue(STAT_FREE,   0), 10) || 0;
         var nodig  = parseInt(GM_getValue(STAT_NODIG,  0), 10) || 0;
         var failed = parseInt(GM_getValue(STAT_FAILED, 0), 10) || 0;
         var parts  = [];
         parts.push(added + ' added');
         if (owned)  parts.push(owned  + ' already owned');
+        if (free)   parts.push(free   + ' free e-mail download(s) skipped');
         if (nodig)  parts.push(nodig  + ' no digital option');
         if (failed) parts.push(failed + ' failed');
         return parts.join(', ');
@@ -244,6 +258,7 @@
         GM_deleteValue(STAT_OWNED);
         GM_deleteValue(STAT_NODIG);
         GM_deleteValue(STAT_FAILED);
+        GM_deleteValue(STAT_FREE);
     }
 
     function abortQueue() {
@@ -431,6 +446,29 @@
         return '';
     }
 
+    // ── Free e-mail download detection ───────────────────────────────────────────
+    //
+    // Some releases are given away in exchange for an e-mail address. They are
+    // not sold through the cart, and data-tralbum misreports them as fixed-price
+    // (observed: minimum_price=1.5, set_price=1.5, download_pref=1 on a track
+    // whose only action was a "Free Download" button). The DOM is the reliable
+    // signal. Both conditions must hold:
+    //   1. the digital item has no .buyItemExtra element (no price block, and
+    //      no "name your price" text), and
+    //   2. a button within .ft is labelled exactly "Free Download".
+    // NYP and fixed-price releases always have a .buyItemExtra, so they are
+    // never matched.
+
+    function isFreeEmailDownload(digitalItem) {
+        var hasExtra = !!digitalItem.querySelector('.buyItemExtra');
+        var freeBtn = Array.from(digitalItem.querySelectorAll('.ft button')).some(function (b) {
+            return /^\s*free download\s*$/i.test(b.textContent);
+        });
+        log('isFreeEmailDownload: hasBuyItemExtra=' + hasExtra +
+            ' freeDownloadButton=' + freeBtn);
+        return !hasExtra && freeBtn;
+    }
+
     // ── Tralbum data ─────────────────────────────────────────────────────────────
     //
     // NYP detection (either is sufficient):
@@ -606,8 +644,7 @@
 
     // addToCart validates the server's reply:
     //   - cart_data.items must be a non-empty array, otherwise the server has
-    //     returned a blank cart (observed when a free/e-mail-download track was
-    //     posted) → { ok:false, wiped:true }
+    //     returned a blank cart → { ok:false, wiped:true }
     //   - the item count must not be lower than after the previous add
     //     → { ok:false, wiped:true }
     //   - the item just added must be present → otherwise { ok:false, wiped:false }
@@ -852,11 +889,22 @@
             return;
         }
 
+        // Free e-mail downloads are not sold through the cart: skip them.
+        if (isFreeEmailDownload(digitalItem)) {
+            incStat(STAT_FREE);
+            var freeTitle = document.querySelector('h2.trackTitle') ||
+                            document.querySelector('#name-section h2');
+            var freeName = freeTitle ? freeTitle.textContent.trim() : '(unknown)';
+            showBanner('🎁 Free e-mail download: "' + freeName + '" — skipping.', '#7f8c8d');
+            if (advance) setTimeout(advance, getDelay());
+            return;
+        }
+
         var domSymbol = readDomPriceSymbol(digitalItem);
         log('Step 2c: DOM price symbol = "' + domSymbol + '"');
 
         if (!digitalItem.querySelector('.buyItemExtra')) {
-            log('Step 2d: digital item has no .buyItemExtra (possible free/e-mail download model). HTML: ' +
+            log('Step 2d: digital item has no .buyItemExtra but did not match the free e-mail pattern. HTML: ' +
                 digitalItem.outerHTML.replace(/\s+/g, ' ').substring(0, 1500));
         }
 
@@ -989,10 +1037,7 @@
                 GM_setValue(TOTAL_KEY,    urls2.length);
                 GM_setValue(NEXT_KEY,     urls2[0]);
                 GM_deleteValue(CARTCOUNT_KEY);
-                GM_setValue(STAT_ADDED,   0);
-                GM_setValue(STAT_OWNED,   0);
-                GM_setValue(STAT_NODIG,   0);
-                GM_setValue(STAT_FAILED,  0);
+                resetStats();
                 showBanner('▶ Queued ' + urls2.length + ' release(s). Starting…');
                 setTimeout(function () { location.href = urls2[0]; }, 800);
             });
@@ -1184,10 +1229,7 @@
                 GM_setValue(ACTIVE_KEY,  '1');
                 GM_setValue(TOTAL_KEY,   fromHereTotal);
                 GM_deleteValue(CARTCOUNT_KEY);
-                GM_setValue(STAT_ADDED,  0);
-                GM_setValue(STAT_OWNED,  0);
-                GM_setValue(STAT_NODIG,  0);
-                GM_setValue(STAT_FAILED, 0);
+                resetStats();
 
                 if (single) {
                     log('Phase 2b: single-release mode (' + singleReason + ')');
