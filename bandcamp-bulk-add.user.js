@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bandcamp – Add All Digital Releases to Cart
 // @namespace    https://github.com/ianmacd/bandcamp-bulk-add
-// @version      7.84
+// @version      7.85
 // @description  Queues every digital release on a Bandcamp /music page and POSTs
 //               each directly to the Bandcamp cart API. The buy dialog is never
 //               opened: the minimum for a name-your-price release is read from
@@ -395,6 +395,12 @@
 //               @namespace (so Tampermonkey treats this as a new script; see
 //               the README), @author, @license MIT, @homepageURL, @supportURL,
 //               and @updateURL/@downloadURL for automatic updates from GitHub.
+//               v7.85: The currency prefix in Bandcamp's CurrencyData is
+//               HTML-escaped (the euro is "&#x20AC;"), so a name-your-price
+//               release priced in euros was announced as "at &#x20AC;0.50".
+//               The prefix is now decoded (decodeEntities) before it is shown,
+//               and before resolveItemIso compares it with a symbol read from
+//               the page.
 // @author       Ian Macdonald
 // @license      MIT
 // @homepageURL  https://github.com/ianmacd/bandcamp-bulk-add
@@ -669,7 +675,7 @@
     // ── Logging ──────────────────────────────────────────────────────────────────
 
     function log(msg) {
-        console.log('[BC-Cart v7.84] ' + msg);
+        console.log('[BC-Cart v7.85] ' + msg);
         // Remember why the in-place side-cart update failed (shown after a
         // fallback reload).
         var m = /^(?:updateSideCartInPlace: |refreshSideCart: the in-place update threw: )(.*)$/.exec(msg);
@@ -936,6 +942,16 @@
     // CurrencyData — or, when the symbol is shared by several currencies (as
     // "$" is), the cart reply's own currency if it is one of them.
     // Returns '' when none is usable.
+    // CurrencyData.info[...].prefix is HTML-escaped, e.g. "&#x20AC;" for the
+    // euro. A <textarea> decodes entities without parsing markup. (v7.85)
+    function decodeEntities(s) {
+        s = String(s || '');
+        if (s.indexOf('&') < 0) return s;
+        var ta = document.createElement('textarea');
+        ta.innerHTML = s;
+        return ta.value;
+    }
+
     function resolveItemIso(tb, floorIso, symbol, domIso, cartCurrency) {
         var W    = pageWin();
         var info = W.CurrencyData && W.CurrencyData.info;
@@ -954,7 +970,7 @@
         var sym = String(symbol || '').trim();
         if (sym) {
             var hits = Object.keys(info).filter(function (k) {
-                return info[k] && info[k].prefix === sym;
+                return info[k] && decodeEntities(info[k].prefix).trim() === sym; // (v7.85)
             });
             if (hits.length === 1) {
                 candidates.push(hits[0]);
@@ -2074,7 +2090,7 @@
             }
             log('getNypMinPrice: ' + min + ' ' + iso + ' (' +
                 (type === 'album' ? 'medium' : 'small') + '_min_price)');
-            return { minPrice: min, displayCurrency: info.prefix || '', iso: iso };
+            return { minPrice: min, displayCurrency: decodeEntities(info.prefix), iso: iso }; // (v7.85)
         } catch (e) {
             log('getNypMinPrice failed: ' + e);
             return null;
