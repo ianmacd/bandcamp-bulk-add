@@ -12,7 +12,8 @@ cart API. See README.md for what it does.
 - **Changelog.** Each version gets an entry at the end of the changelog in the
   `@description` block of the header (`//               vX.YY: …`), written
   in full sentences. Code comments also mark changes with `(vX.YY)`.
-- **Log prefix.** `log()` prints `[BC-Cart vX.YY]`; update it with the version.
+- **Log prefix.** `log()` prints `[BC-Cart vX.YY]`, taking the version from
+  `@version` via `GM_info` (since 7.86), so it needs no edit.
 - **Commits.** One commit per version, message `vX.YY` plus the changelog
   entry; tag it `vX.YY`.
 - **Line endings.** LF. Keep the file UTF-8 (it contains emoji and "…").
